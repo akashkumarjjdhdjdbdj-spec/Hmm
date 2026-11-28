@@ -1,0 +1,1820 @@
+name: akash
+
+on:
+ workflow_dispatch:
+  inputs:
+   reset_apps:
+    description: "Saved installed apps delete karke fresh Windows se shuru"
+    type: boolean
+    default: false
+
+permissions:
+ contents: write
+ actions: write
+
+# Naya run tab tak wait kare jab tak purana run apna Final Save pura na kar le
+concurrency:
+ group: akash
+ cancel-in-progress: false
+
+jobs:
+ secure-rdp:
+  runs-on: windows-2022
+  timeout-minutes: 360
+  defaults:
+   run:
+    shell: pwsh
+  env:
+   GH_TOKEN: ${{ github.token }}
+   RESET_APPS: ${{ inputs.reset_apps }}
+   TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+   TS_TAGS: "tag:rdp"
+
+  steps:
+  - name: Record Job Start Time
+    run: |
+     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+     "JOB_START=$now" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+     Write-Host "Job start: $now"
+  - name: Restore Saved Data
+    run: |
+     $ErrorActionPreference = "Continue"
+     $dir  = "C:\RDPData"
+     $repo = $env:GITHUB_REPOSITORY
+     $tar  = "$env:SystemRoot\System32\tar.exe"
+     @'
+     $ErrorActionPreference = "Continue"
+     function Get-AssetNames {
+      try { return @(gh release view rdp-data --repo $env:GITHUB_REPOSITORY --json assets -q ".assets[].name" 2>$null) } catch { return @() }
+     }
+     function Remove-Asset($n) {
+      gh release delete-asset rdp-data $n --repo $env:GITHUB_REPOSITORY --yes 2>&1 | Out-Null
+     }
+     function Split-File($file, $prefix, [long]$size) {
+      $in = [IO.File]::OpenRead($file)
+      $buf = New-Object byte[] (4MB)
+      $i = 0
+      $names = @()
+      while ($in.Position -lt $in.Length) {
+       $i++
+       $pn = "{0}.part{1:D3}" -f $prefix, $i
+       $o = [IO.File]::Create($pn)
+       [long]$written = 0
+       while ($written -lt $size -and $in.Position -lt $in.Length) {
+        $want = [int][Math]::Min([long]$buf.Length, [long]($size - $written))
+        $n = $in.Read($buf, 0, $want)
+        if ($n -le 0) { break }
+        $o.Write($buf, 0, $n)
+        $written += $n
+       }
+       $o.Close()
+       $names += $pn
+      }
+      $in.Close()
+      return $names
+     }
+     function Save-Archive($name, $baseDir, $sources, $excludes) {
+      $tar = "$env:SystemRoot\System32\tar.exe"
+      $d = "$env:TEMP\save"
+      New-Item -ItemType Directory -Force -Path $d | Out-Null
+      $f = "$d\$name"
+      Remove-Item $f -Force -ErrorAction SilentlyContinue
+      Get-ChildItem $d -Filter "$name.part*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      $a = @("-czf", $f) + @($excludes) + @("-C", $baseDir) + @($sources)
+      & $tar @a
+      if (-not (Test-Path $f)) { Write-Host "$name ban hi nahi paya"; return }
+      $len = (Get-Item $f).Length
+      $mb = [math]::Round($len / 1MB)
+      $existing = @(Get-AssetNames)
+      if ($len -le 1800MB) {
+       gh release upload rdp-data $f --repo $env:GITHUB_REPOSITORY --clobber
+       if ($LASTEXITCODE -ne 0) { Write-Host "$name upload fail"; Remove-Item $f -Force -ErrorAction SilentlyContinue; return }
+       foreach ($n in $existing) { if ($n -like "$name.part*") { Remove-Asset $n } }
+       Write-Host "[$(Get-Date)] $name saved ($mb MB)"
+      } else {
+       $parts = @(Split-File $f "$d\$name" ([long]1800MB))
+       $ok = $true
+       foreach ($p in $parts) {
+        gh release upload rdp-data $p --repo $env:GITHUB_REPOSITORY --clobber
+        if ($LASTEXITCODE -ne 0) { $ok = $false; break }
+       }
+       if ($ok) {
+        $keep = @($parts | ForEach-Object { Split-Path $_ -Leaf })
+        foreach ($n in $existing) {
+         if ($n -eq $name -or ($n -like "$name.part*" -and $keep -notcontains $n)) { Remove-Asset $n }
+        }
+        Write-Host "[$(Get-Date)] $name saved in $($parts.Count) parts ($mb MB)"
+       } else { Write-Host "$name part upload fail, purana saved rakha" }
+       foreach ($p in $parts) { Remove-Item $p -Force -ErrorAction SilentlyContinue }
+      }
+      Remove-Item $f -Force -ErrorAction SilentlyContinue
+     }
+     function Restore-Archive($name, $dest) {
+      $tar = "$env:SystemRoot\System32\tar.exe"
+      $t = $env:TEMP
+      Remove-Item "$t\$name" -Force -ErrorAction SilentlyContinue
+      Get-ChildItem $t -Filter "$name.part*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern $name --dir $t --clobber 2>$null
+      if (-not (Test-Path "$t\$name")) {
+       gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern "$name.part*" --dir $t --clobber 2>$null
+       $parts = @(Get-ChildItem $t -Filter "$name.part*" -ErrorAction SilentlyContinue | Sort-Object Name)
+       if ($parts.Count -gt 0) {
+        $out = [IO.File]::Create("$t\$name")
+        foreach ($p in $parts) {
+         $in = [IO.File]::OpenRead($p.FullName)
+         $in.CopyTo($out)
+         $in.Close()
+         Remove-Item $p.FullName -Force -ErrorAction SilentlyContinue
+        }
+        $out.Close()
+       }
+      }
+      if (Test-Path "$t\$name") {
+       New-Item -ItemType Directory -Force -Path $dest | Out-Null
+       & $tar -xzf "$t\$name" -C $dest
+       Remove-Item "$t\$name" -Force -ErrorAction SilentlyContinue
+       return $true
+      }
+      return $false
+     }
+     function Get-AppSig($base, $src) {
+      $cnt = 0; $sum = [long]0; $mx = [long]0
+      foreach ($s in @($src)) {
+       $p = Join-Path $base ($s -replace '/', '\')
+       if (-not (Test-Path -LiteralPath $p)) { continue }
+       foreach ($f in @(Get-ChildItem -LiteralPath $p -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        if ($f.FullName -match '(?i)cache|crashpad|\\logs\\') { continue }
+        $cnt++
+        $sum += $f.Length
+        $t = $f.LastWriteTimeUtc.Ticks
+        if ($t -gt $mx) { $mx = $t }
+       }
+      }
+      return "$cnt|$sum|$mx"
+     }
+     function Save-AppArchives($prof, [switch]$SigOnly) {
+      $exApp = @(
+       "--exclude=*Cache*", "--exclude=*cache*", "--exclude=Crashpad", "--exclude=GrShaderCache", "--exclude=ShaderCache",
+       "--exclude=AppData/Local/Google/Chrome",
+       "--exclude=AppData/Local/BraveSoftware",
+       "--exclude=AppData/Local/Microsoft/Windows",
+       "--exclude=AppData/Local/Microsoft/WindowsApps",
+       "--exclude=AppData/Roaming/Microsoft/Windows",
+       "--exclude=AppData/Roaming/.minecraft/assets",
+       "--exclude=AppData/Roaming/.minecraft/libraries",
+       "--exclude=AppData/Roaming/.minecraft/runtime",
+       "--exclude=AppData/Roaming/.minecraft/logs",
+       "--exclude=AppData/Roaming/.minecraft/webcache"
+      )
+      $sd = "C:\app-sigs"
+      New-Item -ItemType Directory -Force -Path $sd | Out-Null
+      $groups = @(
+       @{ pre = "al"; rel = "AppData/Local"; skip = @("Temp", "Packages", "CrashDumps", "D3DSCache", "PeerDistRepub", "VirtualStore", "ConnectedDevices", "History", "Application Data", "Temporary Internet Files", "INetCache") },
+       @{ pre = "ar"; rel = "AppData/Roaming"; skip = @() },
+       @{ pre = "ao"; rel = "AppData/LocalLow"; skip = @() }
+      )
+      foreach ($g in $groups) {
+       $root = Join-Path $prof ($g.rel -replace '/', '\')
+       if (-not (Test-Path -LiteralPath $root)) { continue }
+       $items = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue | Where-Object {
+        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ($g.skip -notcontains $_.Name)
+       })
+       foreach ($it in $items) {
+        $src = "$($g.rel)/$($it.Name)"
+        $name = "$($g.pre)-" + ($it.Name -replace '[^A-Za-z0-9_-]', '_') + ".tgz"
+        $sig = Get-AppSig $prof @($src)
+        $sf = "$sd\$name.sig"
+        if ($SigOnly) { Set-Content -Path $sf -Value $sig -NoNewline; continue }
+        if ($sig -eq "0|0|0") { continue }
+        if ((Test-Path $sf) -and ((Get-Content $sf -Raw).Trim() -eq $sig)) { continue }
+        Save-Archive $name $prof @($src) $exApp
+        $have = @(Get-AssetNames | Where-Object { $_ -eq $name -or $_ -like "$name.part*" })
+        if ($have.Count -gt 0) { Set-Content -Path $sf -Value $sig -NoNewline }
+        else { Write-Host "$name save nahi hua, agli baar phir try hoga" }
+       }
+      }
+     }
+     function Upload-WithBackup($file) {
+      $leaf = Split-Path $file -Leaf
+      $base = [IO.Path]::GetFileNameWithoutExtension($leaf)
+      $ext  = [IO.Path]::GetExtension($leaf)
+      $bak  = "$base.bak$ext"
+      $tmp  = "$env:TEMP\bakdl"
+      New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+      Remove-Item "$tmp\$leaf", "$tmp\$bak" -Force -ErrorAction SilentlyContinue
+      gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern $leaf --dir $tmp --clobber 2>$null | Out-Null
+      if ((Test-Path "$tmp\$leaf") -and ((Get-Item "$tmp\$leaf").Length -gt 0)) {
+       Rename-Item -LiteralPath "$tmp\$leaf" -NewName $bak -Force
+       gh release upload rdp-data "$tmp\$bak" --repo $env:GITHUB_REPOSITORY --clobber 2>&1 | Out-Null
+      }
+      gh release upload rdp-data $file --repo $env:GITHUB_REPOSITORY --clobber 2>&1 | Out-Null
+      return ($LASTEXITCODE -eq 0)
+     }
+     function Get-Asset($leaf, $to, [switch]$Tgz) {
+      $base = [IO.Path]::GetFileNameWithoutExtension($leaf)
+      $ext  = [IO.Path]::GetExtension($leaf)
+      foreach ($n in @($leaf, "$base.bak$ext")) {
+       $p = Join-Path $to $n
+       Remove-Item $p -Force -ErrorAction SilentlyContinue
+       gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern $n --dir $to --clobber 2>$null | Out-Null
+       if (-not (Test-Path $p) -or (Get-Item $p).Length -lt 1) { continue }
+       if ($Tgz) {
+        & "$env:SystemRoot\System32\tar.exe" -tzf $p 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Host "$n kharab hai, backup try karte hain"; continue }
+       }
+       if ($n -ne $leaf) { Write-Host "$leaf nahi mila/kharab, backup $n use kiya" }
+       return $p
+      }
+      return $null
+     }
+     function Dump-Tree($path, $rel) {
+      $o = @()
+      $k = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+      if (-not $k) { return @() }
+      foreach ($n in $k.GetValueNames()) {
+       $kind = $k.GetValueKind($n).ToString()
+       $v = $k.GetValue($n, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+       if ($kind -eq "Binary") { $v = [Convert]::ToBase64String([byte[]]$v) }
+       $o += [pscustomobject]@{ r = $rel; n = $n; k = $kind; v = $v }
+      }
+      foreach ($sk in $k.GetSubKeyNames()) { $o += @(Dump-Tree "$path\$sk" "$rel\$sk") }
+      return $o
+     }
+     '@ | Set-Content -Path "C:\persist-lib.ps1"
+     . "C:\persist-lib.ps1"
+     @'
+     function Invoke-TsAuth([switch]$Reset) {
+      $tsx = "$env:ProgramFiles\Tailscale\tailscale.exe"
+      if (-not $env:TS_AUTHKEY -or -not (Test-Path $tsx)) { return $false }
+      $key = $env:TS_AUTHKEY.Trim()
+      $a = @("up", "--unattended", "--hostname=akash-rdp")
+      if ($key -like "tskey-client-*") {
+       if ($key -notmatch '\?') { $key = $key + "?ephemeral=false&preauthorized=true" }
+       $tags = "tag:rdp"
+       if ($env:TS_TAGS) { $tags = $env:TS_TAGS }
+       $a += "--advertise-tags=$tags"
+      }
+      $a += "--auth-key=$key"
+      if ($Reset) { $a += "--reset" }
+      $p = Start-Process $tsx -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput "$env:TEMP\ts_auth_out.txt" -RedirectStandardError "$env:TEMP\ts_auth_err.txt"
+      if (-not $p.WaitForExit(90000)) { try { $p.Kill() } catch {} }
+      foreach ($lf in "$env:TEMP\ts_auth_out.txt", "$env:TEMP\ts_auth_err.txt") {
+       $lt = (Get-Content $lf -Raw -ErrorAction SilentlyContinue)
+       if ($lt) { Write-Host ("  [tailscale up] " + ($lt.Trim() -replace 'tskey-[A-Za-z0-9_\-?=&]+', 'tskey-***')) }
+      }
+      return $true
+     }
+     '@ | Set-Content -Path "C:\ts-auth.ps1"
+     New-Item -ItemType Directory -Force -Path $dir | Out-Null
+     foreach ($f in "Desktop","Documents","Downloads","Pictures","Videos","Music") {
+      New-Item -ItemType Directory -Force -Path "$dir\$f" | Out-Null
+     }
+     @'
+     $ErrorActionPreference = "Continue"
+     . "C:\persist-lib.ps1"
+     $prof = $null
+     $sid = $null
+     try {
+      $sid = (Get-LocalUser -Name $env:RDP_USER).SID.Value
+      $prof = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+     } catch {}
+     if (-not $prof) { $prof = "C:\Users\$env:RDP_USER" }
+     Write-Host "Profile path: $prof"
+     if (Test-Path "C:\save-quick.ps1") { & "C:\save-quick.ps1" }
+     try {
+      $wpDir = "C:\RDPData\wallpaper"
+      New-Item -ItemType Directory -Force -Path $wpDir | Out-Null
+      $cur = $null; $style = "10"; $tile = "0"
+      if ($sid) {
+       $hk = "Registry::HKEY_USERS\$sid\Control Panel\Desktop"
+       if (Test-Path $hk) {
+        $dp = Get-ItemProperty $hk
+        $cur = $dp.Wallpaper
+        if ($dp.WallpaperStyle) { $style = "$($dp.WallpaperStyle)" }
+        if ($dp.TileWallpaper) { $tile = "$($dp.TileWallpaper)" }
+       }
+      }
+      if (-not $cur -or -not (Test-Path $cur)) { $cur = "$prof\AppData\Roaming\Microsoft\Windows\Themes\TranscodedWallpaper" }
+      if (Test-Path $cur) {
+       $ext = [IO.Path]::GetExtension($cur); if (-not $ext) { $ext = ".jpg" }
+       $dest = "$wpDir\wall$ext"
+       if ($cur -ne $dest) {
+        Get-ChildItem $wpDir -Filter "wall.*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        Copy-Item $cur $dest -Force
+       }
+       @{ style = $style; tile = $tile } | ConvertTo-Json | Set-Content "$wpDir\settings.json"
+       Write-Host "Wallpaper saved: $cur"
+      } else { Write-Host "Wallpaper file nahi mili, purana saved wallpaper rakha" }
+     } catch { Write-Host "Wallpaper save fail: $_" }
+     try {
+      $hiv = "$env:TEMP\settings.hiv"
+      Remove-Item $hiv -Force -ErrorAction SilentlyContinue
+      if ($sid -and (Test-Path "Registry::HKEY_USERS\$sid")) {
+       reg save "HKU\$sid" $hiv /y | Out-Null
+      } elseif (Test-Path "$prof\NTUSER.DAT") {
+       Copy-Item "$prof\NTUSER.DAT" $hiv -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-Path $hiv) {
+       if (Upload-WithBackup $hiv) { Write-Host "[$(Get-Date)] Windows settings saved" }
+       else { Write-Host "Windows settings upload fail" }
+      } else { Write-Host "Settings hive nahi bana, purana saved rakha" }
+     } catch { Write-Host "Settings save fail: $_" }
+     try {
+      $ms = "$env:TEMP\machstage"
+      Remove-Item $ms -Recurse -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force -Path "$ms\mach" | Out-Null
+      $mkeys = @(
+       "HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
+       "HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp",
+       "HKLM\SOFTWARE\Policies",
+       "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies"
+      )
+      $mi = 0
+      foreach ($mk in $mkeys) { $mi++; reg export $mk "$ms\mach\k$mi.reg" /y 2>&1 | Out-Null }
+      Save-Archive "machine.tgz" $ms @("mach") @()
+     } catch { Write-Host "machine settings save fail: $_" }
+     Save-Archive "data.tgz" "C:\RDPData" @(".") @()
+     # PEHLE apps (Discord etc.) save hote hain, har app ka alag chhota archive, sirf changed wale
+     try { Save-AppArchives $prof } catch { Write-Host "App archives save fail: $_" }
+     $exB = @("--exclude=*Cache*", "--exclude=*cache*", "--exclude=Crashpad", "--exclude=GrShaderCache", "--exclude=ShaderCache")
+     $browsers = @(
+      @{ n = "chrome.tgz";  p = @("AppData/Local/Google/Chrome") },
+      @{ n = "brave.tgz";   p = @("AppData/Local/BraveSoftware") },
+      @{ n = "shell.tgz";   p = @("AppData/Roaming/Microsoft/Windows/Start Menu", "AppData/Roaming/Microsoft/Windows/Themes", "AppData/Roaming/Microsoft/Windows/SendTo", "AppData/Roaming/Microsoft/Windows/Libraries", "AppData/Roaming/Microsoft/Windows/Templates", "AppData/Roaming/Microsoft/Internet Explorer/Quick Launch", "AppData/Roaming/Microsoft/Windows/PowerShell") },
+      @{ n = "fonts.tgz";   p = @("AppData/Local/Microsoft/Windows/Fonts") }
+     )
+     foreach ($b in $browsers) {
+      $have = @($b.p | Where-Object { Test-Path -LiteralPath ("$prof\" + ($_ -replace "/", "\")) })
+      if ($have.Count -gt 0) { Save-Archive $b.n $prof $have $exB }
+      else { Write-Host "$($b.n): data nahi mila, skip" }
+     }
+     $skipRoot = @("AppData", "Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "OneDrive", "Application Data", "Local Settings", "My Documents", "Cookies", "NetHood", "PrintHood", "Recent", "SendTo", "Start Menu", "Templates")
+     $rootItems = @(Get-ChildItem $prof -Force -ErrorAction SilentlyContinue | Where-Object {
+      -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ($skipRoot -notcontains $_.Name) -and ($_.Name -notlike "NTUSER*") -and ($_.Name -notlike "ntuser*")
+     } | ForEach-Object { $_.Name })
+     if ($rootItems.Count -gt 0) { Save-Archive "profile.tgz" $prof $rootItems @("--exclude=*Cache*", "--exclude=*cache*") }
+     exit 0
+     '@ | Set-Content -Path "C:\save-data.ps1"
+     @'
+     $ErrorActionPreference = "Continue"
+     . "C:\persist-lib.ps1"
+     try {
+      $tsDir = "$env:ProgramData\Tailscale"
+      if (-not (Test-Path "$tsDir\server-state.conf")) { Write-Host "Tailscale state file nahi mili, save skip"; exit 0 }
+      # sirf tab save karo jab Tailscale sach me Running ho (kharab/NeedsLogin state save na ho)
+      $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+      $okState = $false
+      try {
+       $stj = (cmd /c "`"$tsExe`" status --json 2>nul") | Out-String | ConvertFrom-Json
+       if ($stj.BackendState -eq "Running") { $okState = $true }
+      } catch {}
+      if (-not $okState) { Write-Host "Tailscale Running nahi hai, state save skip (purana safe rakha)"; exit 0 }
+      $sig = ""
+      try {
+       $sig = (Get-FileHash "$tsDir\server-state.conf" -Algorithm SHA1).Hash
+       $cf = "$tsDir\ts-use-count.txt"
+       if (Test-Path $cf) { $sig += "-" + (Get-Content $cf -Raw).Trim() }
+      } catch {}
+      if ($sig -and (Test-Path "C:\ts-sig.txt") -and ((Get-Content "C:\ts-sig.txt" -Raw).Trim() -eq $sig)) { exit 0 }
+      $stage = "$env:TEMP\tsstage"
+      Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force -Path "$stage\Tailscale" | Out-Null
+      Get-ChildItem $tsDir -File -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "$stage\Tailscale\" -Force -ErrorAction SilentlyContinue }
+      if (-not (Test-Path "$stage\Tailscale\server-state.conf")) { Write-Host "Tailscale state copy nahi hui, save skip"; exit 0 }
+      $f = "$env:TEMP\tailscale-state.tgz"
+      Remove-Item $f -Force -ErrorAction SilentlyContinue
+      & "$env:SystemRoot\System32\tar.exe" -czf $f -C $stage Tailscale
+      # archive check: kharab/adhoori file upload na ho
+      & "$env:SystemRoot\System32\tar.exe" -tzf $f 2>&1 | Out-Null
+      if ($LASTEXITCODE -ne 0 -or (Get-Item $f).Length -lt 200) { Write-Host "Tailscale archive kharab, upload skip"; exit 0 }
+      if (Upload-WithBackup $f) {
+       if ($sig) { Set-Content -Path "C:\ts-sig.txt" -Value $sig -NoNewline }
+       Write-Host "[$(Get-Date)] Tailscale state saved"
+      } else { Write-Host "Tailscale state upload fail, agli baar phir try hoga" }
+     } catch { Write-Host "Tailscale state save fail: $_" }
+     exit 0
+     '@ | Set-Content -Path "C:\save-ts.ps1"
+     @'
+     $ErrorActionPreference = "Continue"
+     . "C:\persist-lib.ps1"
+     # Tailscale login state (sirf change hone par upload)
+     if (Test-Path "C:\save-ts.ps1") { & "C:\save-ts.ps1" }
+     # Taskbar pins: tabhi save jab user session chal chuka ho aur restore apply ho chuka ho (purana achha data overwrite na ho)
+     $tb = "C:\ProgramData\rdp-taskbar"
+     try {
+      if (Test-Path "$tb\applied.flag") {
+       $sid = $null; $prof = $null
+       try {
+        $sid = (Get-LocalUser -Name $env:RDP_USER).SID.Value
+        $prof = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+       } catch {}
+       if ($sid -and $prof) {
+        $loaded = $false
+        $root = "Registry::HKEY_USERS\$sid"
+        if (-not (Test-Path $root)) {
+         reg load HKU\TbSave "$prof\NTUSER.DAT" 2>&1 | Out-Null
+         if ($LASTEXITCODE -eq 0) { $loaded = $true; $root = "Registry::HKEY_USERS\TbSave" } else { $root = $null }
+        }
+        if ($root) {
+         $tbRel = "Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"
+         $items = @(Dump-Tree "$root\$tbRel" $tbRel)
+         $hasFav = @($items | Where-Object { $_.r -eq $tbRel -and $_.n -eq "Favorites" }).Count -gt 0
+         if ($hasFav) {
+          $pinDir = "$prof\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned"
+          $json = ConvertTo-Json -InputObject @($items) -Depth 4 -Compress
+          $sb = New-Object System.Text.StringBuilder
+          [void]$sb.Append($json)
+          if (Test-Path -LiteralPath $pinDir) {
+           foreach ($f in @(Get-ChildItem -LiteralPath $pinDir -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object FullName)) {
+            [void]$sb.Append($f.FullName.Substring($pinDir.Length))
+            [void]$sb.Append("|")
+            [void]$sb.Append((Get-FileHash -LiteralPath $f.FullName -Algorithm MD5).Hash)
+           }
+          }
+          $sha = [System.Security.Cryptography.SHA1]::Create()
+          $sig = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString())))
+          if (-not ((Test-Path "$tb\sig.txt") -and ((Get-Content "$tb\sig.txt" -Raw).Trim() -eq $sig))) {
+           $st = "$env:TEMP\tbstage"
+           Remove-Item $st -Recurse -Force -ErrorAction SilentlyContinue
+           New-Item -ItemType Directory -Force -Path $st | Out-Null
+           Set-Content -Path "$st\taskband.json" -Value $json
+           if (Test-Path -LiteralPath $pinDir) { Copy-Item -LiteralPath $pinDir -Destination "$st\UserPinned" -Recurse -Force -ErrorAction SilentlyContinue }
+           $tf = "$env:TEMP\taskbar.tgz"
+           Remove-Item $tf -Force -ErrorAction SilentlyContinue
+           & "$env:SystemRoot\System32\tar.exe" -czf $tf -C $st .
+           & "$env:SystemRoot\System32\tar.exe" -tzf $tf 2>&1 | Out-Null
+           if ($LASTEXITCODE -eq 0 -and (Test-Path $tf)) {
+            if (Upload-WithBackup $tf) { Set-Content -Path "$tb\sig.txt" -Value $sig -NoNewline; Write-Host "[$(Get-Date)] Taskbar pins saved" }
+            else { Write-Host "Taskbar upload fail, agli baar phir try hoga" }
+           }
+          }
+         }
+        }
+        if ($loaded) { $items = $null; [gc]::Collect(); [gc]::WaitForPendingFinalizers(); Start-Sleep -Seconds 1; reg unload HKU\TbSave | Out-Null }
+       }
+      }
+     } catch { Write-Host "Taskbar save fail: $_" }
+     exit 0
+     '@ | Set-Content -Path "C:\save-quick.ps1"
+     reg load HKU\DefTmp "C:\Users\Default\NTUSER.DAT" | Out-Null
+     $k = "Registry::HKEY_USERS\DefTmp\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+     if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+     $map = @{
+      "Desktop" = "Desktop"
+      "Personal" = "Documents"
+      "{374DE290-123F-4565-9164-39C4925E467B}" = "Downloads"
+      "My Pictures" = "Pictures"
+      "My Video" = "Videos"
+      "My Music" = "Music"
+     }
+     foreach ($n in $map.Keys) {
+      Set-ItemProperty -Path $k -Name $n -Value "$dir\$($map[$n])" -Type ExpandString
+     }
+     [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+     Start-Sleep -Seconds 2
+     reg unload HKU\DefTmp | Out-Null
+     gh release view rdp-data --repo $repo *> $null
+     if ($LASTEXITCODE -ne 0) {
+      gh release create rdp-data --repo $repo --title "RDP data" --notes "Saved RDP data. Delete mat karna."
+      Write-Host "Pehli baar run hai, purana data nahi hai."
+     } else {
+      if (Restore-Archive "data.tgz" $dir) {
+       Write-Host "Purana data restore ho gaya."
+      } else {
+       gh release download rdp-data --repo $repo --pattern data.zip --dir $env:TEMP --clobber
+       if (Test-Path "$env:TEMP\data.zip") {
+        Expand-Archive "$env:TEMP\data.zip" -DestinationPath $dir -Force
+        Write-Host "Purana data.zip restore ho gaya."
+       } else {
+        Write-Host "Abhi tak koi data save nahi hua."
+       }
+      }
+     }
+     exit 0
+  - name: Load or Generate Password (user Administrator, password random pehli baar, baad me same)
+    run: |
+     $ErrorActionPreference = "Continue"
+     $tmp = "$env:TEMP\creds"
+     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+     $f = "$tmp\rdp-creds.json"
+     Remove-Item $f -Force -ErrorAction SilentlyContinue
+     gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern rdp-creds.json --dir $tmp --clobber 2>$null | Out-Null
+     $c = $null
+     try { if (Test-Path $f) { $c = Get-Content $f -Raw | ConvertFrom-Json } } catch {}
+     function Get-Rand([int]$len, [string]$chars) {
+      $o = New-Object System.Text.StringBuilder
+      for ($i = 0; $i -lt $len; $i++) { [void]$o.Append($chars[[Security.Cryptography.RandomNumberGenerator]::GetInt32(0, $chars.Length)]) }
+      return $o.ToString()
+     }
+     if ($c -and $c.user -eq "Administrator" -and $c.pass) {
+      Write-Host "Saved password mil gaya, wahi use hoga."
+     } elseif ($c -and $c.pass) {
+      $c = [pscustomobject]@{ user = "Administrator"; pass = $c.pass }
+      $c | ConvertTo-Json | Set-Content -Path $f
+      gh release upload rdp-data $f --repo $env:GITHUB_REPOSITORY --clobber
+      if ($LASTEXITCODE -ne 0) { Write-Error "Credentials save nahi hue"; exit 1 }
+      Write-Host "Purana password rakha, user Administrator set kiya."
+     } else {
+      $p = Get-Rand 16 "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
+      $c = [pscustomobject]@{ user = "Administrator"; pass = $p }
+      $c | ConvertTo-Json | Set-Content -Path $f
+      gh release upload rdp-data $f --repo $env:GITHUB_REPOSITORY --clobber
+      if ($LASTEXITCODE -ne 0) { Write-Error "Credentials save nahi hue"; exit 1 }
+      Write-Host "User Administrator, naya random password bana aur save ho gaya."
+     }
+     "RDP_USER=$($c.user)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+     "RDP_PASS=$($c.pass)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+     exit 0
+  - name: Restore Machine Settings
+    run: |
+     $ErrorActionPreference = "Continue"
+     . "C:\persist-lib.ps1"
+     $t = "$env:TEMP\mach-restore"
+     Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
+     if (Restore-Archive "machine.tgz" $t) {
+      foreach ($r in @(Get-ChildItem "$t\mach" -Filter "*.reg" -ErrorAction SilentlyContinue)) {
+       reg import $r.FullName 2>&1 | Out-Null
+      }
+      Write-Host "Machine settings restore ho gayi."
+     } else { Write-Host "Machine settings abhi tak save nahi hui." }
+     exit 0
+  - name: Chrome Login Fix (App-Bound Encryption OFF)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     $k = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
+     New-Item -Path $k -Force | Out-Null
+     Set-ItemProperty -Path $k -Name ApplicationBoundEncryptionEnabled -Value 0 -Type DWord
+     Write-Host "Chrome ApplicationBoundEncryptionEnabled=0 set (Google login save hoga)"
+     exit 0
+  - name: Fresh Windows Cleanup
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     . "C:\persist-lib.ps1"
+     $names = @(Get-AssetNames)
+     if (($names -notcontains "fresh-v2.flag") -or ($env:RESET_APPS -eq "true")) {
+      Write-Host "Purane saved apps (VS Code/Antigravity etc.) clear kar rahe hain"
+      foreach ($n in $names) { if ($n -like "apps-files*" -or $n -like "apps-meta*") { Remove-Asset $n } }
+      Set-Content -Path "$env:TEMP\fresh-v2.flag" -Value "ok" -NoNewline
+      gh release upload rdp-data "$env:TEMP\fresh-v2.flag" --repo $env:GITHUB_REPOSITORY --clobber
+     }
+     foreach ($d in "C:\RDPData\Desktop", "C:\Users\Public\Desktop") {
+      foreach ($pat in "Visual Studio Code*", "Antigravity*", "Codex*", "ChatGPT*", "Microsoft Edge*", "Firefox*", "R *", "RStudio*", "Unity Hub*", "Unity*") {
+       Get-ChildItem $d -Filter "$pat.lnk" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      }
+     }
+     @'
+     $ErrorActionPreference = "Continue"
+     $procs = @()
+     $ff = "C:\Program Files\Mozilla Firefox\uninstall\helper.exe"
+     if (Test-Path $ff) { $procs += Start-Process $ff -ArgumentList "/S" -PassThru }
+     $vs = "C:\Program Files\Microsoft VS Code\unins000.exe"
+     if (Test-Path $vs) { $procs += Start-Process $vs -ArgumentList "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES" -PassThru }
+     $edge = Get-ChildItem "C:\Program Files (x86)\Microsoft\Edge\Application" -Directory -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match '^\d' } |
+      ForEach-Object { Join-Path $_.FullName "Installer\setup.exe" } |
+      Where-Object { Test-Path $_ } | Select-Object -First 1
+     if ($edge) { $procs += Start-Process $edge -ArgumentList "--uninstall", "--system-level", "--verbose-logging", "--force-uninstall" -PassThru }
+     Get-Process -Name "Unity Hub", "Unity" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+     $uh = "C:\Program Files\Unity Hub\Uninstall Unity Hub.exe"
+     if (Test-Path $uh) { $procs += Start-Process $uh -ArgumentList "/S" -PassThru }
+     $rU = Get-ChildItem "C:\Program Files\R" -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName "unins000.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+     if ($rU) { $procs += Start-Process $rU -ArgumentList "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES" -PassThru }
+     foreach ($p in $procs) { if (-not $p.WaitForExit(120000)) { try { $p.Kill() } catch {} } }
+     $sm = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs"
+     foreach ($pat in "Firefox*", "Microsoft Edge*", "R *", "RStudio*", "Unity Hub*", "Unity*") { Get-ChildItem $sm -Filter "$pat.lnk" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }
+     Remove-Item "$sm\Visual Studio Code" -Recurse -Force -ErrorAction SilentlyContinue
+     foreach ($d in "Unity Hub", "R") { Remove-Item "$sm\$d" -Recurse -Force -ErrorAction SilentlyContinue }
+     Set-Content -Path "C:\cleanup.done" -Value "ok"
+     '@ | Set-Content -Path "C:\fresh-cleanup.ps1"
+     Remove-Item "C:\cleanup.done" -Force -ErrorAction SilentlyContinue
+     Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:\fresh-cleanup.ps1"
+     Write-Host "Cleanup background me shuru (Firefox/Edge/VS Code uninstall)."
+     exit 0
+  - name: Configure Core RDP Settings
+    run: |
+     $ErrorActionPreference = "Continue"
+     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+         -Name "fDenyTSConnections" -Value 0 -Force
+     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+         -Name "UserAuthentication" -Value 0 -Force
+     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+         -Name "SecurityLayer" -Value 1 -Force
+     netsh advfirewall firewall delete rule name="RDP-Tailscale"
+     netsh advfirewall firewall add rule name="RDP-Tailscale" `
+     dir=in action=allow protocol=TCP localport=3389
+     Restart-Service -Name TermService -Force
+     exit 0
+  - name: Windows 10 Style Desktop (Server Manager off)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     New-Item -Path 'HKLM:\SOFTWARE\Microsoft\ServerManager' -Force | Out-Null
+     Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\ServerManager' -Name DoNotOpenServerManagerAtLogon -Value 1 -Type DWord
+     Get-ScheduledTask -TaskName ServerManager -ErrorAction SilentlyContinue | Disable-ScheduledTask | Out-Null
+     # Shutdown Event Tracker popup band
+     $rel = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Reliability'
+     New-Item -Path $rel -Force | Out-Null
+     Set-ItemProperty -Path $rel -Name ShutdownReasonOn -Value 0 -Type DWord
+     Set-ItemProperty -Path $rel -Name ShutdownReasonUI -Value 0 -Type DWord
+     # IE Enhanced Security (Chrome/Edge downloads warning) off
+     foreach ($g in '{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}', '{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}') {
+      Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\$g" -Name IsInstalled -Value 0 -ErrorAction SilentlyContinue
+     }
+     Write-Host "Server Manager popup off"
+     exit 0
+  - name: Set Anime Wallpaper
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     $b64 = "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"
+     $dir = "C:\Windows\Web\Wallpaper\Custom"
+     New-Item -ItemType Directory -Force -Path $dir | Out-Null
+     $img = "$dir\anime-wallpaper.jpg"
+     [IO.File]::WriteAllBytes($img, [Convert]::FromBase64String($b64))
+     # Sabhi users ke liye wallpaper (policy), style 10 = Fill
+     $pol = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+     New-Item -Path $pol -Force | Out-Null
+     Set-ItemProperty -Path $pol -Name Wallpaper -Value $img -Type String
+     Set-ItemProperty -Path $pol -Name WallpaperStyle -Value "10" -Type String
+     Write-Host "Anime wallpaper set: $img"
+     exit 0
+  - name: Hide Test Mode / Build Watermark
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     Write-Host "--- BCD (pehle) ---"
+     bcdedit /enum '{current}' 2>&1 | Out-String | Write-Host
+     bcdedit /set testsigning off 2>&1 | Write-Host
+     bcdedit /set nointegritychecks off 2>&1 | Write-Host
+     foreach ($h in @("C:\Users\Default\NTUSER.DAT", "C:\Users\Administrator\NTUSER.DAT")) {
+      if (Test-Path $h) {
+       reg load HKU\TmpHive $h 2>&1 | Out-Null
+       if ($LASTEXITCODE -eq 0) {
+        reg add "HKU\TmpHive\Control Panel\Desktop" /v PaintDesktopVersion /t REG_DWORD /d 0 /f | Out-Null
+        [gc]::Collect(); Start-Sleep -Seconds 1
+        reg unload HKU\TmpHive | Out-Null
+        Write-Host "Watermark setting applied: $h"
+       }
+      }
+     }
+     exit 0
+  - name: Set India Region (Timezone, Location, Language)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     try { Set-TimeZone -Id "India Standard Time" } catch { tzutil /s "India Standard Time" }
+     try { Set-WinHomeLocation -GeoId 113 } catch { Write-Host "HomeLocation fail: $_" }
+     try { Set-Culture -CultureInfo en-IN } catch { Write-Host "Culture fail: $_" }
+     try { Set-WinSystemLocale -SystemLocale en-IN } catch { Write-Host "SystemLocale fail: $_" }
+     try { Set-WinUserLanguageList -LanguageList en-IN -Force } catch { Write-Host "LangList fail: $_" }
+     try { Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true } catch { Write-Host "Copy intl settings fail: $_" }
+     Write-Host "Region set: India (IST, en-IN)"
+     Write-Host "Time now: $(Get-Date)"
+     exit 0
+  - name: Enable Audio and Mic (RDP Redirection)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     foreach ($svc in "AudioEndpointBuilder", "Audiosrv", "MMCSS", "UmRdpService") {
+      Set-Service -Name $svc -StartupType Automatic -ErrorAction SilentlyContinue
+      Start-Service -Name $svc -ErrorAction SilentlyContinue
+     }
+     # RDP: speaker + mic redirection allow
+     $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+     New-Item -Path $ts -Force | Out-Null
+     Set-ItemProperty -Path $ts -Name fDisableAudioCapture -Value 0 -Type DWord
+     Remove-ItemProperty -Path $ts -Name AudioRedirectionMode -ErrorAction SilentlyContinue
+     $wsk = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+     Set-ItemProperty -Path $wsk -Name fDisableAudioCapture -Value 0 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDisableAudioCapture -Value 0 -Type DWord -ErrorAction SilentlyContinue
+     # Windows microphone privacy: apps (Discord) ko mic access allow
+     $cap = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+     New-Item -Path $cap -Force | Out-Null
+     Set-ItemProperty -Path $cap -Name Value -Value Allow -Type String
+     $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'
+     New-Item -Path $pol -Force | Out-Null
+     Set-ItemProperty -Path $pol -Name LetAppsAccessMicrophone -Value 1 -Type DWord
+     # Naye users (akash) ke liye bhi mic allow (Default profile)
+     reg load HKU\DefAud "C:\Users\Default\NTUSER.DAT" | Out-Null
+     $dk = 'Registry::HKEY_USERS\DefAud\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+     New-Item -Path $dk -Force | Out-Null
+     Set-ItemProperty -Path $dk -Name Value -Value Allow -Type String
+     [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+     Start-Sleep -Seconds 2
+     reg unload HKU\DefAud | Out-Null
+     Restart-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue
+     Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
+     Get-Service AudioEndpointBuilder, Audiosrv, TermService | Format-Table Name, Status, StartType | Out-String | Write-Host
+     Write-Host "Speaker + Mic redirection ON, mic privacy allow set"
+     exit 0
+  - name: Install Virtual Mic (VB-CABLE) - PC side mic
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     $zip = "$env:TEMP\vbcable.zip"
+     $dir = "$env:TEMP\vbcable"
+     try { Invoke-WebRequest -Uri "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip" -OutFile $zip -UseBasicParsing -ErrorAction Stop } catch { Write-Host "VB-CABLE download fail: $_" }
+     if (Test-Path $zip) {
+      Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+      Expand-Archive -Path $zip -DestinationPath $dir -Force
+      # driver publisher ko trust karo taaki install silent chale
+      $cat = Get-ChildItem $dir -Recurse -Filter "*.cat" -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($cat) {
+       $sig = Get-AuthenticodeSignature $cat.FullName
+       if ($sig.SignerCertificate) {
+        $cer = "$env:TEMP\vb.cer"
+        [IO.File]::WriteAllBytes($cer, $sig.SignerCertificate.Export('Cert'))
+        certutil -addstore -f TrustedPublisher $cer | Out-Null
+       }
+      }
+      $setup = Get-ChildItem $dir -Recurse -Include "VBCABLE_Setup_x64.exe" -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1
+      if ($setup) { Start-Process -FilePath $setup.FullName -ArgumentList "-i", "-h" -WorkingDirectory $setup.DirectoryName -Wait -NoNewWindow }
+     }
+     Start-Sleep -Seconds 5
+     $found = @(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "VB-Audio|CABLE" })
+     if ($found.Count -eq 0) {
+      Write-Host "Direct install se nahi mila, choco se try kar rahe hain"
+      choco install vb-cable -y --no-progress 2>&1 | Out-Null
+      Start-Sleep -Seconds 5
+      $found = @(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "VB-Audio|CABLE" })
+     }
+     Restart-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue
+     if ($found.Count -gt 0) { Write-Host "Virtual mic ready: 'CABLE Output (VB-Audio Virtual Cable)' (apps me mic ki jagah ye chuno)" }
+     else { Write-Host "Virtual mic install nahi hua (VB-CABLE)" }
+     Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Format-Table Name, Status | Out-String | Write-Host
+     exit 0
+  - name: Performance Tuning (low CPU/RAM, smooth RDP)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     # High performance power plan
+     powercfg /setactive SCHEME_MIN 2>&1 | Out-Null
+     powercfg /change standby-timeout-ac 0 | Out-Null
+     powercfg /change monitor-timeout-ac 0 | Out-Null
+     # Defender real-time scan band (sabse bada CPU khane wala)
+     try {
+      Set-MpPreference -DisableRealtimeMonitoring $true -DisableIOAVProtection $true -DisableBehaviorMonitoring $true -DisableScriptScanning $true -DisableArchiveScanning $true
+      Write-Host "Defender real-time OFF"
+     } catch { Write-Host "Defender off fail: $_" }
+     # Faltu background services band + disabled
+     $svcs = @("wuauserv","UsoSvc","WaaSMedicSvc","DiagTrack","SysMain","WSearch","WerSvc","DoSvc","dmwappushservice","MapsBroker","RetailDemo","docker","com.docker.service","MSSQLSERVER",'MSSQL$SQLEXPRESS',"SQLWriter","SQLBrowser","postgresql-x64-14","postgresql-x64-15","postgresql-x64-16","MySQL","MongoDB","W3SVC","WAS","Jenkins")
+     foreach ($n in $svcs) {
+      $sv = Get-Service -Name $n -ErrorAction SilentlyContinue
+      if ($sv) {
+       Stop-Service -Name $n -Force -ErrorAction SilentlyContinue
+       Set-Service -Name $n -StartupType Disabled -ErrorAction SilentlyContinue
+      }
+     }
+     # Windows Update + telemetry policies
+     $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+     New-Item -Path $wu -Force | Out-Null
+     Set-ItemProperty -Path $wu -Name NoAutoUpdate -Value 1 -Type DWord
+     $dc = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+     New-Item -Path $dc -Force | Out-Null
+     Set-ItemProperty -Path $dc -Name AllowTelemetry -Value 0 -Type DWord
+     # RDP smooth: 16-bit color, UDP+TCP, compression, no persistent bitmap cache lag
+     $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+     New-Item -Path $ts -Force | Out-Null
+     Set-ItemProperty -Path $ts -Name ColorDepth -Value 3 -Type DWord
+     Set-ItemProperty -Path $ts -Name SelectTransport -Value 0 -Type DWord
+     Set-ItemProperty -Path $ts -Name MaxCompressionLevel -Value 2 -Type DWord
+     Set-ItemProperty -Path $ts -Name fClientDisableUDP -Value 0 -Type DWord
+     Set-ItemProperty -Path $ts -Name VisualExperiencePolicy -Value 1 -Type DWord
+     $tsl = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+     Set-ItemProperty -Path $tsl -Name KeepAliveEnable -Value 1 -Type DWord
+     Set-ItemProperty -Path $tsl -Name KeepAliveInterval -Value 1 -Type DWord
+     # Animations/transparency band (naye users ke liye Default profile me)
+     reg load HKU\DefPerf "C:\Users\Default\NTUSER.DAT" | Out-Null
+     $base = 'Registry::HKEY_USERS\DefPerf'
+     New-Item -Path "$base\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" -Force | Out-Null
+     Set-ItemProperty -Path "$base\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" -Name VisualFXSetting -Value 2 -Type DWord
+     New-Item -Path "$base\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Force | Out-Null
+     Set-ItemProperty -Path "$base\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name EnableTransparency -Value 0 -Type DWord
+     New-Item -Path "$base\Control Panel\Desktop" -Force | Out-Null
+     Set-ItemProperty -Path "$base\Control Panel\Desktop" -Name UserPreferencesMask -Value ([byte[]](0x90,0x12,0x03,0x80,0x10,0x00,0x00,0x00)) -Type Binary
+     New-Item -Path "$base\Control Panel\Desktop\WindowMetrics" -Force | Out-Null
+     Set-ItemProperty -Path "$base\Control Panel\Desktop\WindowMetrics" -Name MinAnimate -Value "0" -Type String
+     [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+     Start-Sleep -Seconds 2
+     reg unload HKU\DefPerf | Out-Null
+     Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
+     # Heavy scheduled tasks band (NGEN, telemetry, Defender scan, update, Server Manager)
+     $paths = @("\Microsoft\Windows\.NET Framework\*","\Microsoft\Windows\Application Experience\*","\Microsoft\Windows\Customer Experience Improvement Program\*","\Microsoft\Windows\UpdateOrchestrator\*","\Microsoft\Windows\WindowsUpdate\*","\Microsoft\Windows\Windows Defender\*","\Microsoft\Windows\Servicing\*","\Microsoft\Windows\Server Manager\*","\Microsoft\Windows\Defrag\*","\Microsoft\Windows\DiskDiagnostic\*","\Microsoft\Windows\Maintenance\*","\Microsoft\Windows\Windows Error Reporting\*","\Microsoft\Windows\Chkdsk\*")
+     foreach ($tp in $paths) {
+      Get-ScheduledTask -TaskPath $tp -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+     }
+     $mt = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'
+     New-Item -Path $mt -Force | Out-Null
+     Set-ItemProperty -Path $mt -Name MaintenanceDisabled -Value 1 -Type DWord
+     Get-Process -Name mscorsvw, CompatTelRunner, TiWorker, MusNotification, MoUsoCoreWorker, ServerManager, wsqmcons, DismHost -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+     Write-Host "Heavy scheduled tasks disabled"
+     $os = Get-CimInstance Win32_OperatingSystem
+     $ramUsed = [math]::Round((($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / $os.TotalVisibleMemorySize) * 100)
+     Write-Host "Performance tuning done. RAM use abhi: $ramUsed%"
+     exit 0
+  - name: Create RDP User (akash)
+    run: |
+     $ErrorActionPreference = "Continue"
+     $user = $env:RDP_USER
+     $pass = $env:RDP_PASS
+     try {
+      secedit /export /cfg C:\secpol.cfg | Out-Null
+      (Get-Content C:\secpol.cfg) -replace 'PasswordComplexity = 1', 'PasswordComplexity = 0' -replace 'MinimumPasswordLength = \d+', 'MinimumPasswordLength = 0' | Set-Content C:\secpol.cfg
+      secedit /configure /db C:\Windows\security\local.sdb /cfg C:\secpol.cfg /areas SECURITYPOLICY | Out-Null
+     } catch { Write-Host "Password policy change fail: $_" }
+     $securePass = ConvertTo-SecureString $pass -AsPlainText -Force
+     if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
+      Set-LocalUser -Name $user -Password $securePass -PasswordNeverExpires $true
+      Enable-LocalUser -Name $user -ErrorAction SilentlyContinue
+     } else {
+      try {
+       New-LocalUser -Name $user -Password $securePass -AccountNeverExpires -PasswordNeverExpires | Out-Null
+      } catch {
+       Write-Host "New-LocalUser fail ($_), net user se try kar rahe hain"
+       net user $user "$pass" /add /y
+      }
+     }
+     Add-LocalGroupMember -Group "Administrators" -Member $user -ErrorAction SilentlyContinue
+     Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user -ErrorAction SilentlyContinue
+     if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
+      Write-Error "User creation failed"
+      exit 1
+     }
+     Write-Host "User '$user' ready."
+  - name: Hide runneradmin (sirf akash dikhe)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     $k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
+     New-Item -Path $k -Force | Out-Null
+     Set-ItemProperty -Path $k -Name runneradmin -Value 0 -Type DWord
+     Remove-LocalGroupMember -Group "Remote Desktop Users" -Member runneradmin -ErrorAction SilentlyContinue
+     Write-Host "runneradmin login screen se hidden (account delete nahi, kyunki workflow isi se chal raha hai)"
+     exit 0
+  - name: Create Profile and Restore App Data
+    run: |
+     $ErrorActionPreference = "Continue"
+     Add-Type -TypeDefinition @"
+     using System;
+     using System.Text;
+     using System.Runtime.InteropServices;
+     public class UserProf {
+      [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+      public static extern int CreateProfile(
+       [MarshalAs(UnmanagedType.LPWStr)] string pszUserSid,
+       [MarshalAs(UnmanagedType.LPWStr)] string pszUserName,
+       [Out][MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszProfilePath,
+       uint cchProfilePath);
+     }
+     "@
+     $sid = (Get-LocalUser -Name $env:RDP_USER).SID.Value
+     Write-Host "RDP user SID: $sid"
+     gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern last-sid.txt --dir $env:TEMP --clobber 2>$null
+     if (Test-Path "$env:TEMP\last-sid.txt") {
+      $oldSid = (Get-Content "$env:TEMP\last-sid.txt" -Raw).Trim()
+      if ($oldSid -eq $sid) { Write-Host "SID SAME HAI: saved login (Chrome/VS Code) chal sakte hain" }
+      else { Write-Host "SID BADLA (purana $oldSid): Windows-encrypted login is machine par nahi chalega" }
+     }
+     Set-Content -Path "$env:TEMP\last-sid.txt" -Value $sid -NoNewline
+     gh release upload rdp-data "$env:TEMP\last-sid.txt" --repo $env:GITHUB_REPOSITORY --clobber
+     $sb  = New-Object System.Text.StringBuilder 260
+     $hr  = [UserProf]::CreateProfile($sid, $env:RDP_USER, $sb, 260)
+     Write-Host "CreateProfile result: $hr  path: $sb"
+     $prof = $null
+     try {
+      $prof = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+     } catch {}
+     if (-not $prof) {
+      Write-Host "PROFILE NAHI BANA - AppData restore skip (varna login par galat profile ban sakta hai)"
+      exit 0
+     }
+     Write-Host "Profile path: $prof"
+     . "C:\persist-lib.ps1"
+     # purane (legacy) archives pehle, phir naye per-app archives upar se overwrite karte hain
+     foreach ($name in "appdata.tgz", "chrome.tgz", "brave.tgz", "shell.tgz", "fonts.tgz", "applocal.tgz", "approaming.tgz", "applow.tgz", "profile.tgz") {
+      if (Restore-Archive $name $prof) { Write-Host "$name restore ho gaya." }
+      else { Write-Host "$name abhi tak save nahi hua." }
+     }
+     $appNames = @(Get-AssetNames | ForEach-Object { $_ -replace '\.part\d+$', '' } | Where-Object { $_ -match '^(al|ar|ao)-.+\.tgz$' } | Sort-Object -Unique)
+     foreach ($name in $appNames) {
+      if (Restore-Archive $name $prof) { Write-Host "$name restore ho gaya." }
+      else { Write-Host "$name restore nahi hua." }
+     }
+     try { Save-AppArchives $prof -SigOnly } catch { Write-Host "sig init fail: $_" }
+     Write-Host "AppData\Local after restore: $((Get-ChildItem "$prof\AppData\Local" -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ', ')"
+     try {
+      $ErrorActionPreference = "Continue"
+      $hiv = Get-Asset "settings.hiv" $env:TEMP
+      if (-not $hiv) { $hiv = "$env:TEMP\settings.hiv" }
+      $hive = "$prof\NTUSER.DAT"
+      if ((Test-Path $hiv) -and (Test-Path $hive)) {
+       reg load HKU\RdpNew "$hive" | Out-Null
+       reg load HKU\RdpOld "$hiv" | Out-Null
+       $cv = "Software\Microsoft\Windows\CurrentVersion"
+       $keys = @(
+        "Control Panel", "Environment", "Keyboard Layout",
+        "$cv\Themes", "$cv\Search", "$cv\Run", "$cv\Uninstall", "$cv\Policies",
+        "$cv\Explorer\Advanced", "$cv\Explorer\Accent", "$cv\Explorer\StuckRects3",
+        "$cv\Explorer\Taskband", "$cv\Explorer\CabinetState", "$cv\Explorer\HideDesktopIcons",
+        "$cv\Explorer\Ribbon", "$cv\Explorer\StartPage", "$cv\Explorer\StartPage2",
+        "Software\Microsoft\Windows\DWM", "Console", "Network", "Printers",
+        "$cv\Explorer\FileExts", "$cv\Explorer\RecentDocs", "$cv\Explorer\TypedPaths",
+        "$cv\Explorer\Wallpapers", "$cv\Explorer\VisualEffects", "$cv\Explorer\ComDlg32",
+        "$cv\Explorer\Streams", "$cv\Applets", "$cv\Notifications\Settings",
+        "Software\Microsoft\Windows NT\CurrentVersion\Fonts"
+       )
+       foreach ($k in $keys) {
+        if (Test-Path -LiteralPath "Registry::HKEY_USERS\RdpOld\$k") {
+         reg copy "HKU\RdpOld\$k" "HKU\RdpNew\$k" /s /f | Out-Null
+        }
+       }
+       foreach ($v in @(Get-ChildItem "Registry::HKEY_USERS\RdpOld\Software" -ErrorAction SilentlyContinue)) {
+        $vn = $v.PSChildName
+        if ($vn -in "Microsoft", "Classes", "Policies", "Wow6432Node") { continue }
+        reg copy "HKU\RdpOld\Software\$vn" "HKU\RdpNew\Software\$vn" /s /f | Out-Null
+       }
+       $msDeny = @("Windows", "Windows NT", "Cryptography", "SystemCertificates", "IdentityCRL", "Protected Storage System Provider", "Windows Defender", "Active Setup", "CTF", "Input", "InputPersonalization", "Personalization", "Multimedia", "MSF", "Speech", "SystemSettings", "Internet Explorer", "OneDrive", "WindowsRuntime")
+       foreach ($v in @(Get-ChildItem "Registry::HKEY_USERS\RdpOld\Software\Microsoft" -ErrorAction SilentlyContinue)) {
+        $vn = $v.PSChildName
+        if ($msDeny -contains $vn) { continue }
+        reg copy "HKU\RdpOld\Software\Microsoft\$vn" "HKU\RdpNew\Software\Microsoft\$vn" /s /f | Out-Null
+       }
+       [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+       Start-Sleep -Seconds 2
+       reg unload HKU\RdpOld | Out-Null
+       reg unload HKU\RdpNew | Out-Null
+       Write-Host "Windows settings restore ho gayi."
+      } else { Write-Host "Saved Windows settings abhi nahi hain, skip" }
+     } catch { Write-Host "Settings restore fail: $_" }
+     try {
+      $wp = Get-ChildItem "C:\RDPData\wallpaper" -Filter "wall.*" -ErrorAction SilentlyContinue | Select-Object -First 1
+      $hive = "$prof\NTUSER.DAT"
+      if ($wp -and (Test-Path $hive)) {
+       $style = "10"; $tile = "0"
+       if (Test-Path "C:\RDPData\wallpaper\settings.json") {
+        $j = Get-Content "C:\RDPData\wallpaper\settings.json" -Raw | ConvertFrom-Json
+        if ($j.style) { $style = "$($j.style)" }
+        if ($j.tile) { $tile = "$($j.tile)" }
+       }
+       reg load HKU\RdpWall "$hive" | Out-Null
+       $k = "Registry::HKEY_USERS\RdpWall\Control Panel\Desktop"
+       Set-ItemProperty -Path $k -Name Wallpaper -Value $wp.FullName
+       Set-ItemProperty -Path $k -Name WallpaperStyle -Value $style
+       Set-ItemProperty -Path $k -Name TileWallpaper -Value $tile
+       @'
+       $wp = Get-ChildItem "C:\RDPData\wallpaper" -Filter "wall.*" -ErrorAction SilentlyContinue | Select-Object -First 1
+       if (-not $wp) { exit 0 }
+       $style = "10"; $tile = "0"
+       try {
+        $j = Get-Content "C:\RDPData\wallpaper\settings.json" -Raw | ConvertFrom-Json
+        if ($j.style) { $style = "$($j.style)" }
+        if ($j.tile) { $tile = "$($j.tile)" }
+       } catch {}
+       $dk = "HKCU:\Control Panel\Desktop"
+       Set-ItemProperty -Path $dk -Name WallpaperStyle -Value $style
+       Set-ItemProperty -Path $dk -Name TileWallpaper -Value $tile
+       Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class WallApply { [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int SystemParametersInfo(int a, int b, string c, int d); }'
+       [WallApply]::SystemParametersInfo(20, 0, $wp.FullName, 3) | Out-Null
+     '@ | Set-Content -Path "C:\apply-wall.ps1"
+       reg add "HKU\RdpWall\Software\Microsoft\Windows\CurrentVersion\Run" /v ApplyWallpaper /t REG_SZ /d "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\apply-wall.ps1" /f | Out-Null
+       [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+       Start-Sleep -Seconds 2
+       reg unload HKU\RdpWall | Out-Null
+       Write-Host "Wallpaper restore set: $($wp.FullName)"
+      } else { Write-Host "Saved wallpaper abhi nahi hai, skip" }
+     } catch { Write-Host "Wallpaper restore fail: $_" }
+     try {
+      $tb = "C:\ProgramData\rdp-taskbar"
+      Remove-Item $tb -Recurse -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force -Path "$tb\restore" | Out-Null
+      icacls $tb /grant "*S-1-5-32-545:(OI)(CI)M" | Out-Null
+      $tbz = Get-Asset "taskbar.tgz" $env:TEMP -Tgz
+      if ($tbz) {
+       & "$env:SystemRoot\System32\tar.exe" -xzf $tbz -C "$tb\restore"
+       Remove-Item $tbz -Force -ErrorAction SilentlyContinue
+       Write-Host "Saved taskbar pins mil gaye, logon par apply honge."
+      } else { Write-Host "Saved taskbar abhi nahi hai, skip" }
+      $hiveT = "$prof\NTUSER.DAT"
+      if (Test-Path $hiveT) {
+
+
+     @'
+     $ErrorActionPreference = "Continue"
+     $tb = "C:\ProgramData\rdp-taskbar"
+     function L($m) { "[$(Get-Date -Format T)] $m" | Add-Content "$tb\apply.log" }
+     if (Test-Path "$tb\applied.flag") { exit 0 }
+     $my = (Get-Process -Id $PID).SessionId
+     $src = "$tb\restore"
+     if (-not (Test-Path "$src\taskband.json")) {
+      L "saved taskbar nahi hai, kuch apply nahi kiya"
+      Set-Content -Path "$tb\applied.flag" -Value "none"
+      exit 0
+     }
+     try {
+      # explorer ready hone ka wait, phir apps restore / Chrome install ka thoda wait (pins ka exe maujood ho)
+      for ($i = 0; $i -lt 45; $i++) {
+       if (@(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $my }).Count -gt 0) { break }
+       Start-Sleep -Seconds 2
+      }
+      Start-Sleep -Seconds 5
+      for ($i = 0; $i -lt 75 -and -not (Test-Path "C:\apps-restored.flag"); $i++) { Start-Sleep -Seconds 2 }
+      for ($i = 0; $i -lt 60; $i++) {
+       if ((Test-Path "C:\bg-install.log") -and ((Get-Content "C:\bg-install.log" -Raw) -match "bg install done")) { break }
+       Start-Sleep -Seconds 2
+      }
+      $items = @(Get-Content "$src\taskband.json" -Raw | ConvertFrom-Json)
+      $hkcu = [Microsoft.Win32.Registry]::CurrentUser
+      $root = "Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"
+      try { $hkcu.DeleteSubKeyTree($root, $false) } catch {}
+      foreach ($e in $items) {
+       $sk = $hkcu.CreateSubKey($e.r)
+       $kind = [Microsoft.Win32.RegistryValueKind]$e.k
+       switch ($e.k) {
+        "Binary"      { $val = [byte[]][Convert]::FromBase64String([string]$e.v) }
+        "DWord"       { $val = [int]$e.v }
+        "QWord"       { $val = [long]$e.v }
+        "MultiString" { $val = [string[]]@($e.v) }
+        default       { $val = [string]$e.v }
+       }
+       $sk.SetValue($e.n, $val, $kind)
+       $sk.Close()
+      }
+      $pinSrc = "$src\UserPinned"
+      $pinDst = "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned"
+      if (Test-Path $pinSrc) {
+       New-Item -ItemType Directory -Force -Path $pinDst | Out-Null
+       robocopy $pinSrc $pinDst /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+      }
+      # explorer ko force-kill: graceful band karte to wo purani pins registry me wapas likh deta
+      Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $my } | Stop-Process -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 4
+      if (@(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $my }).Count -eq 0) { Start-Process explorer.exe }
+      Set-Content -Path "$tb\applied.flag" -Value "ok"
+      L "taskbar pins apply ho gaye ($($items.Count) values)"
+     } catch {
+      L "taskbar apply fail: $_"
+      Set-Content -Path "$tb\applied.flag" -Value "fail"
+     }
+     exit 0
+     '@ | Set-Content -Path "C:\apply-taskbar.ps1"
+
+       reg load HKU\RdpTb "$hiveT" | Out-Null
+       reg add "HKU\RdpTb\Software\Microsoft\Windows\CurrentVersion\Run" /v ApplyTaskbar /t REG_SZ /d "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\apply-taskbar.ps1" /f | Out-Null
+       [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+       Start-Sleep -Seconds 2
+       reg unload HKU\RdpTb | Out-Null
+       Write-Host "Taskbar apply logon par chalega (log: C:\ProgramData\rdp-taskbar\apply.log)"
+      }
+     } catch { Write-Host "Taskbar restore setup fail: $_" }
+     exit 0
+  - name: Hide Build Watermark (profile restore ke baad)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     $h = "C:\Users\$env:RDP_USER\NTUSER.DAT"
+     if (Test-Path $h) {
+      reg load HKU\WmHive $h 2>&1 | Out-Null
+      if ($LASTEXITCODE -eq 0) {
+       reg add "HKU\WmHive\Control Panel\Desktop" /v PaintDesktopVersion /t REG_DWORD /d 0 /f | Out-Null
+       [gc]::Collect(); Start-Sleep -Seconds 1
+       reg unload HKU\WmHive | Out-Null
+       Write-Host "Build watermark off: $h"
+      } else { Write-Host "Hive load nahi hua (skip)" }
+     } else { Write-Host "NTUSER.DAT nahi mila: $h" }
+     exit 0
+  - name: Install Tailscale and Restore Saved Login
+    run: |
+     $ErrorActionPreference = "Continue"
+     $installerPath = "$env:TEMP\tailscale.msi"
+     $urls = @("https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi")
+     $installed = $false
+     for ($try = 1; $try -le 4 -and -not $installed; $try++) {
+      foreach ($u in $urls) {
+       Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+       try { Invoke-WebRequest -Uri $u -OutFile $installerPath -ErrorAction Stop } catch { Write-Host "Tailscale download fail ($u): $_"; continue }
+       if (-not (Test-Path $installerPath) -or (Get-Item $installerPath).Length -lt 1MB) { continue }
+       $mp = Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait -PassThru
+       Write-Host "Tailscale msi exit: $($mp.ExitCode) (try $try)"
+       if ($mp.ExitCode -eq 0 -or $mp.ExitCode -eq 3010) { $installed = $true; break }
+      }
+      if (-not $installed) { Start-Sleep -Seconds 10 }
+     }
+     Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+     if (-not $installed) { Write-Error "Tailscale install nahi hua"; exit 1 }
+     for ($i = 0; $i -lt 40; $i++) {
+      $svc = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+      if ($svc -and $svc.Status -eq "Running") { break }
+      if ($svc -and $svc.Status -ne "Running") { Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue }
+      Start-Sleep -Seconds 2
+     }
+     . "C:\persist-lib.ps1"
+     # latest state, na mile ya kharab ho to backup copy (.bak) se restore
+     $tsSaved = Get-Asset "tailscale-state.tgz" $env:TEMP -Tgz
+     if ($tsSaved) {
+      Stop-Service -Name "Tailscale" -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 4
+      New-Item -ItemType Directory -Force -Path "$env:ProgramData" | Out-Null
+      & "$env:SystemRoot\System32\tar.exe" -xzf $tsSaved -C "$env:ProgramData"
+      Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+      for ($i = 0; $i -lt 40; $i++) {
+       $svc = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+       if ($svc -and $svc.Status -eq "Running") { break }
+       Start-Sleep -Seconds 2
+      }
+      Remove-Item $tsSaved -Force -ErrorAction SilentlyContinue
+      Write-Host "Purana Tailscale login restore ho gaya."
+     } else {
+      Write-Host "Saved Tailscale state nahi mila ya kharab hai (TS_AUTHKEY se auto-login, warna naya login link)."
+     }
+     exit 0
+  - name: Install Extra Apps (apps.txt)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     $list = "C:\RDPData\apps.txt"
+     if (-not (Test-Path $list)) { Write-Host "apps.txt nahi hai, skip"; exit 0 }
+     foreach ($line in Get-Content $list) {
+      $l = $line.Trim()
+      if (-not $l -or $l.StartsWith("#")) { continue }
+      Write-Host "=== $l ==="
+      try {
+       if ($l -like "choco:*") { choco install $l.Substring(6) -y --no-progress; continue }
+       if ($l -match '^https?://') {
+        $ext = if ($l -match '\.msi($|\?)') { ".msi" } else { ".exe" }
+        $f = "$env:TEMP\" + [guid]::NewGuid().ToString("N") + $ext
+        Invoke-WebRequest -Uri $l -OutFile $f
+       } elseif ($l -like "file:*") {
+        $f = Join-Path "C:\RDPData" $l.Substring(5)
+       } else {
+        choco install $l -y --no-progress; continue
+       }
+       if (-not (Test-Path $f)) { Write-Host "File nahi mili: $f"; continue }
+       if ($f -like "*.msi") {
+        $p = Start-Process msiexec -ArgumentList "/i", "`"$f`"", "/qn", "/norestart", "ALLUSERS=1" -PassThru
+       } else {
+        $p = Start-Process $f -ArgumentList "/S", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/ALLUSERS" -PassThru
+       }
+       if (-not $p.WaitForExit(300000)) { $p.Kill(); Write-Host "Timeout (5 min): $l" }
+       else { Write-Host "Done, exit code: $($p.ExitCode)" }
+      } catch { Write-Host "Fail: $l -> $_" }
+     }
+     exit 0
+  - name: App Capture - Baseline lo aur purane installed apps restore karo
+    run: |
+     $ErrorActionPreference = "Continue"
+     $tar = "$env:SystemRoot\System32\tar.exe"
+     for ($i = 0; $i -lt 70 -and -not (Test-Path "C:\cleanup.done"); $i++) { Start-Sleep -Seconds 2 }
+     Write-Host "Cleanup done: $(Test-Path 'C:\cleanup.done')"
+     @'
+     function Get-Names($p, [switch]$Dir) {
+      if (-not (Test-Path -LiteralPath $p)) { return @() }
+      if ($Dir) { return @(Get-ChildItem -LiteralPath $p -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }
+      return @(Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+     }
+     function Get-Names2($p) {
+      $o = @()
+      foreach ($t in @(Get-ChildItem -LiteralPath $p -Directory -Force -ErrorAction SilentlyContinue)) {
+       foreach ($c in @(Get-ChildItem -LiteralPath $t.FullName -Directory -Force -ErrorAction SilentlyContinue)) { $o += "$($t.Name)/$($c.Name)" }
+      }
+      return $o
+     }
+     function Get-Keys($p) {
+      if (-not (Test-Path -LiteralPath $p)) { return @() }
+      return @(Get-ChildItem -LiteralPath $p -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName })
+     }
+     function Get-New($cur, $base) {
+      $hs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+      foreach ($b in @($base)) { if ($null -ne $b) { [void]$hs.Add([string]$b) } }
+      return @(@($cur) | Where-Object { $_ -and -not $hs.Contains([string]$_) })
+     }
+     function Get-AppState {
+      $cv   = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion"
+      $cv32 = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion"
+      $mev = @{}
+      $me = [Environment]::GetEnvironmentVariables("Machine")
+      foreach ($k in $me.Keys) { if ($k -ne "Path") { $mev["$k"] = "$($me[$k])" } }
+      return @{
+       pf       = (Get-Names "C:\Program Files" -Dir)
+       pf86     = (Get-Names "C:\Program Files (x86)" -Dir)
+       pf2      = (Get-Names2 "C:\Program Files")
+       pf862    = (Get-Names2 "C:\Program Files (x86)")
+       cf       = (Get-Names "C:\Program Files\Common Files" -Dir)
+       cf86     = (Get-Names "C:\Program Files (x86)\Common Files" -Dir)
+       pd       = (Get-Names "C:\ProgramData" -Dir)
+       sm       = (Get-Names "C:\ProgramData\Microsoft\Windows\Start Menu\Programs")
+       pub      = (Get-Names "C:\Users\Public\Desktop")
+       dd       = @(Get-Names "D:\")
+       cr       = @(Get-Names "C:\" -Dir)
+       sw       = (Get-Keys "HKLM:\SOFTWARE")
+       sw32     = (Get-Keys "HKLM:\SOFTWARE\WOW6432Node")
+       unin     = (Get-Keys "$cv\Uninstall")
+       unin32   = (Get-Keys "$cv32\Uninstall")
+       apppaths = (Get-Keys "$cv\App Paths")
+       cls      = (Get-Keys "HKLM:\SOFTWARE\Classes")
+       svc      = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+       path     = @(([Environment]::GetEnvironmentVariable("Path", "Machine")) -split ';' | Where-Object { $_ })
+       mev      = $mev
+      }
+     }
+     '@ | Set-Content -Path "C:\app-lib.ps1"
+     @'
+     $ErrorActionPreference = "Continue"
+     $tar = "$env:SystemRoot\System32\tar.exe"
+     if (-not (Test-Path "C:\baseline-apps.json") -or -not (Test-Path "C:\apps-restored.flag")) {
+      Write-Host "App capture: baseline/restore abhi pura nahi hua, save skip"
+      exit 0
+     }
+     . "C:\app-lib.ps1"
+     $base = Get-Content "C:\baseline-apps.json" -Raw | ConvertFrom-Json
+     $cur  = Get-AppState
+     $stage = "$env:TEMP\appcap"
+     Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+     New-Item -ItemType Directory -Force -Path "$stage\reg" | Out-Null
+     $skipPd = @("Package Cache", "Microsoft", "Windows", "USOPrivate", "USOShared", "SoftwareDistribution", "ssh", "Packages", "regid*")
+     $dirs = New-Object System.Collections.ArrayList
+     foreach ($n in (Get-New $cur.pf   $base.pf))   { [void]$dirs.Add("Program Files/$n") }
+     foreach ($n in (Get-New $cur.pf86 $base.pf86)) { [void]$dirs.Add("Program Files (x86)/$n") }
+     $skipTop = @("Windows*", "WindowsApps", "ModifiableWindowsApps", "Common Files", "Internet Explorer", "WindowsPowerShell", "Reference Assemblies", "MSBuild", "dotnet", "Microsoft Update Health Tools")
+     $newTop64 = @(Get-New $cur.pf   $base.pf)
+     $newTop86 = @(Get-New $cur.pf86 $base.pf86)
+     if ($null -ne $base.pf2) {
+      foreach ($n in (Get-New $cur.pf2 $base.pf2)) {
+       $t = ($n -split '/')[0]
+       if ($newTop64 -contains $t) { continue }
+       if ($skipTop | Where-Object { $t -like $_ }) { continue }
+       [void]$dirs.Add("Program Files/$n")
+      }
+     }
+     if ($null -ne $base.pf862) {
+      foreach ($n in (Get-New $cur.pf862 $base.pf862)) {
+       $t = ($n -split '/')[0]
+       if ($newTop86 -contains $t) { continue }
+       if ($skipTop | Where-Object { $t -like $_ }) { continue }
+       [void]$dirs.Add("Program Files (x86)/$n")
+      }
+     }
+     foreach ($n in (Get-New $cur.cf   $base.cf))   { [void]$dirs.Add("Program Files/Common Files/$n") }
+     foreach ($n in (Get-New $cur.cf86 $base.cf86)) { [void]$dirs.Add("Program Files (x86)/Common Files/$n") }
+     foreach ($n in (Get-New $cur.pd   $base.pd))   { if (-not ($skipPd | Where-Object { $n -like $_ })) { [void]$dirs.Add("ProgramData/$n") } }
+     foreach ($n in (Get-New $cur.sm   $base.sm))   { [void]$dirs.Add("ProgramData/Microsoft/Windows/Start Menu/Programs/$n") }
+     foreach ($n in (Get-New $cur.pub  $base.pub))  { [void]$dirs.Add("Users/Public/Desktop/$n") }
+     $skipCr = @("RDPData", "Users", "Windows", "Program Files", "Program Files (x86)", "ProgramData", '$Recycle.Bin', "System Volume Information", "Recovery", "PerfLogs", "Documents and Settings", "hostedtoolcache", "Temp", "tmp")
+     foreach ($n in (Get-New $cur.cr $base.cr)) { if (-not ($skipCr -contains $n)) { [void]$dirs.Add($n) } }
+     $skipDd = @("a", "System Volume Information", '$RECYCLE.BIN', "pagefile.sys", "swapfile.sys", "hiberfil.sys", "DATALOSS_WARNING_README.txt")
+     $ddirs = New-Object System.Collections.ArrayList
+     if (Test-Path "D:\") {
+      foreach ($n in (Get-New $cur.dd $base.dd)) { if (-not ($skipDd -contains $n)) { [void]$ddirs.Add($n) } }
+     }
+     $script:i = 0
+     function Export-Key($key) {
+      $script:i++
+      reg export $key "$stage\reg\k_$($script:i).reg" /y 2>&1 | Out-Null
+     }
+     $cvp   = "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion"
+     $cv32p = "HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion"
+     foreach ($n in (Get-New $cur.sw       $base.sw))       { Export-Key "HKLM\SOFTWARE\$n" }
+     foreach ($n in (Get-New $cur.sw32     $base.sw32))     { Export-Key "HKLM\SOFTWARE\WOW6432Node\$n" }
+     foreach ($n in (Get-New $cur.unin     $base.unin))     { Export-Key "$cvp\Uninstall\$n" }
+     foreach ($n in (Get-New $cur.unin32   $base.unin32))   { Export-Key "$cv32p\Uninstall\$n" }
+     foreach ($n in (Get-New $cur.apppaths $base.apppaths)) { Export-Key "$cvp\App Paths\$n" }
+     foreach ($n in (Get-New $cur.cls      $base.cls))      {
+      if ($n -like "AppX*" -or $n -eq "Local Settings" -or $n -eq "PackagedCom") { continue }
+      Export-Key "HKLM\SOFTWARE\Classes\$n"
+     }
+     $svcInfo = @()
+     foreach ($n in (Get-New $cur.svc $base.svc)) {
+      $s = Get-CimInstance Win32_Service -Filter "Name='$n'" -ErrorAction SilentlyContinue
+      if ($s -and $s.PathName -and ($s.PathName -notmatch '(?i)\\Windows\\')) {
+       $svcInfo += [pscustomobject]@{ Name = $s.Name; DisplayName = $s.DisplayName; PathName = $s.PathName; StartMode = $s.StartMode }
+       Export-Key "HKLM\SYSTEM\CurrentControlSet\Services\$n"
+      }
+     }
+     ConvertTo-Json -InputObject @($svcInfo) | Set-Content "$stage\services.json"
+     $newPath = Get-New $cur.path $base.path
+     ConvertTo-Json -InputObject @($newPath) | Set-Content "$stage\path.json"
+     $envDiff = @{}
+     foreach ($k in $cur.mev.Keys) {
+      if ($k -eq "ChocolateyLastPathUpdate") { continue }
+      if ("$($base.mev.$k)" -ne "$($cur.mev[$k])") { $envDiff[$k] = $cur.mev[$k] }
+     }
+     $envDiff | ConvertTo-Json | Set-Content "$stage\env.json"
+     $sb = New-Object System.Text.StringBuilder
+     foreach ($d in $dirs) {
+      $m = Get-ChildItem -LiteralPath ("C:\" + ($d -replace '/', '\')) -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum
+      [void]$sb.Append("$d|$($m.Count)|$($m.Sum);")
+     }
+     foreach ($d in $ddirs) {
+      $m = Get-ChildItem -LiteralPath ("D:\" + $d) -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum
+      [void]$sb.Append("D:$d|$($m.Count)|$($m.Sum);")
+     }
+     foreach ($f in (Get-ChildItem $stage -Recurse -File | Sort-Object FullName)) {
+      [void]$sb.Append((Get-FileHash $f.FullName -Algorithm MD5).Hash)
+     }
+     $sha = [System.Security.Cryptography.SHA1]::Create()
+     $sig = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString())))
+     if ((Test-Path "C:\apps-sig.txt") -and ((Get-Content "C:\apps-sig.txt" -Raw).Trim() -eq $sig)) {
+      Write-Host "App capture: koi naya change nahi, upload skip"
+      exit 0
+     }
+     $ff = "$env:TEMP\apps-files.tgz"
+     Remove-Item $ff -Force -ErrorAction SilentlyContinue
+     if ($dirs.Count -gt 0) {
+      & $tar -czf $ff -C "C:\" $dirs
+      if (Test-Path $ff) {
+       $mb = [math]::Round((Get-Item $ff).Length / 1MB)
+       if ($mb -gt 1900) { Write-Host "apps-files $mb MB hai, 2 GB limit ke paas, save skip" }
+       else {
+        gh release upload rdp-data $ff --repo $env:GITHUB_REPOSITORY --clobber
+        Write-Host "[$(Get-Date)] Installed apps files saved ($mb MB, $($dirs.Count) folders/items)"
+       }
+      }
+     } else {
+      Write-Host "Koi naya app folder nahi mila, purana saved apps-files.tgz waisa hi rakha (delete nahi kiya)"
+     }
+     $fd = "$env:TEMP\apps-files-d.tgz"
+     Remove-Item $fd -Force -ErrorAction SilentlyContinue
+     if ($ddirs.Count -gt 0) {
+      & $tar -czf $fd -C "D:\" $ddirs
+      if (Test-Path $fd) {
+       $mbd = [math]::Round((Get-Item $fd).Length / 1MB)
+       if ($mbd -gt 1900) { Write-Host "apps-files-d $mbd MB hai, 2 GB limit ke paas, save skip" }
+       else {
+        gh release upload rdp-data $fd --repo $env:GITHUB_REPOSITORY --clobber
+        Write-Host "[$(Get-Date)] D: drive files saved ($mbd MB, $($ddirs.Count) items)"
+       }
+      }
+     }
+     $fm = "$env:TEMP\apps-meta.tgz"
+     Remove-Item $fm -Force -ErrorAction SilentlyContinue
+     & $tar -czf $fm -C $stage .
+     if (Test-Path $fm) {
+      gh release upload rdp-data $fm --repo $env:GITHUB_REPOSITORY --clobber
+      Write-Host "[$(Get-Date)] Installed apps registry/services saved"
+     }
+     Set-Content -Path "C:\apps-sig.txt" -Value $sig -NoNewline
+     exit 0
+     '@ | Set-Content -Path "C:\save-apps.ps1"
+     . "C:\app-lib.ps1"
+     Get-AppState | ConvertTo-Json -Depth 4 -Compress | Set-Content "C:\baseline-apps.json"
+     Write-Host "App baseline le liya."
+     gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern apps-files.tgz --dir $env:TEMP --clobber 2>$null
+     if (Test-Path "$env:TEMP\apps-files.tgz") {
+      & $tar -xzf "$env:TEMP\apps-files.tgz" -C "C:\"
+      Write-Host "Installed apps ki files restore ho gayin."
+     } else { Write-Host "Abhi tak koi captured app nahi hai." }
+     gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern apps-files-d.tgz --dir $env:TEMP --clobber 2>$null
+     if ((Test-Path "$env:TEMP\apps-files-d.tgz") -and (Test-Path "D:\")) {
+      & $tar -xzf "$env:TEMP\apps-files-d.tgz" -C "D:\"
+      Write-Host "D: drive ki files restore ho gayin."
+     }
+     gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern apps-meta.tgz --dir $env:TEMP --clobber 2>$null
+     if (Test-Path "$env:TEMP\apps-meta.tgz") {
+      $m = "$env:TEMP\appmeta"
+      Remove-Item $m -Recurse -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force -Path $m | Out-Null
+      & $tar -xzf "$env:TEMP\apps-meta.tgz" -C $m
+      $toStart = @()
+      if (Test-Path "$m\services.json") {
+       foreach ($s in @(Get-Content "$m\services.json" -Raw | ConvertFrom-Json)) {
+        if (-not $s.Name) { continue }
+        if (-not (Get-Service -Name $s.Name -ErrorAction SilentlyContinue)) {
+         $mode = switch ($s.StartMode) { "Auto" { "Automatic" } "Disabled" { "Disabled" } default { "Manual" } }
+         try { New-Service -Name $s.Name -BinaryPathName $s.PathName -DisplayName $s.DisplayName -StartupType $mode | Out-Null; Write-Host "Service bani: $($s.Name)" }
+         catch { Write-Host "Service banane me fail: $($s.Name) -> $_" }
+        }
+        if ($s.StartMode -eq "Auto") { $toStart += $s.Name }
+       }
+      }
+      foreach ($r in @(Get-ChildItem "$m\reg" -Filter "*.reg" -ErrorAction SilentlyContinue)) {
+       reg import $r.FullName 2>&1 | Out-Null
+      }
+      foreach ($n in $toStart) { try { Start-Service -Name $n -ErrorAction Stop } catch { Write-Host "Service start fail: $n" } }
+      if (Test-Path "$m\path.json") {
+       $np = @(Get-Content "$m\path.json" -Raw | ConvertFrom-Json)
+       $parts = @([Environment]::GetEnvironmentVariable("Path", "Machine") -split ';' | Where-Object { $_ })
+       foreach ($p in $np) { if ($p -and ($parts -notcontains $p)) { $parts += $p } }
+       [Environment]::SetEnvironmentVariable("Path", ($parts -join ';'), "Machine")
+      }
+      if (Test-Path "$m\env.json") {
+       $ev = Get-Content "$m\env.json" -Raw | ConvertFrom-Json
+       if ($ev) { foreach ($p in $ev.PSObject.Properties) { [Environment]::SetEnvironmentVariable($p.Name, "$($p.Value)", "Machine") } }
+      }
+      Write-Host "Installed apps ka registry/services/PATH restore ho gaya."
+     }
+     Set-Content -Path "C:\apps-restored.flag" -Value "ok"
+     exit 0
+  - name: Shortcuts and Custom Startup Script
+    continue-on-error: true
+    run: |
+     @'
+     $ErrorActionPreference = "Continue"
+     $desk = "C:\RDPData\Desktop"
+     New-Item -ItemType Directory -Force -Path $desk | Out-Null
+     $ws = New-Object -ComObject WScript.Shell
+     foreach ($d in $desk, "C:\Users\Public\Desktop") {
+      foreach ($pat in "Visual Studio Code*", "Antigravity*", "Codex*", "ChatGPT*", "Microsoft Edge*", "Firefox*", "R *", "RStudio*", "Unity Hub*", "Unity*", "Google Chrome*") {
+       Get-ChildItem $d -Filter "$pat.lnk" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      }
+     }
+     $c = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+     if (-not (Test-Path $c)) { $c = "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" }
+     if (Test-Path $c) {
+      $lnk = $ws.CreateShortcut("$desk\Google Chrome.lnk")
+      $lnk.TargetPath = $c
+      $lnk.WorkingDirectory = Split-Path $c
+      $lnk.Save()
+      Write-Host "Google Chrome: shortcut ban gaya"
+     } else { Write-Host "Chrome exe nahi mila, shortcut skip" }
+     exit 0
+     '@ | Set-Content -Path "C:\make-shortcuts.ps1"
+     & "C:\make-shortcuts.ps1"
+     # custom hook: C:\RDPData\startup.ps1 har start par chalega (machine-wide settings yahan daalo)
+     if (Test-Path "C:\RDPData\startup.ps1") {
+      Write-Host "Running C:\RDPData\startup.ps1"
+      try { & "C:\RDPData\startup.ps1" } catch { Write-Host "startup.ps1 fail: $_" }
+     }
+     exit 0
+  - name: Establish Tailscale Connection
+    run: |
+     $ErrorActionPreference = "Continue"
+     $ts   = "$env:ProgramFiles\Tailscale\tailscale.exe"
+     $host_name = "akash-rdp"
+     . "C:\ts-auth.ps1"
+     function Test-TsDenied {
+      $o = (cmd /c "`"$ts`" status 2>&1") | Out-String
+      return ($o -match '401 Unauthorized|server mode|not allowed|access denied')
+     }
+     function Reset-TsState {
+      Write-Host "Saved Tailscale state is machine par allowed nahi (server mode SID mismatch), state reset kar rahe hain"
+      Stop-Service -Name "Tailscale" -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 4
+      Get-ChildItem "$env:ProgramData\Tailscale" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+      for ($i = 0; $i -lt 20; $i++) {
+       $sv = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+       if ($sv -and $sv.Status -eq "Running") { break }
+       Start-Sleep -Seconds 2
+      }
+      Start-Sleep -Seconds 6
+     }
+     # FIX: restore ki hui purani state par 401 "server mode ... not allowed" aaye to state wipe karke fresh login
+     Start-Sleep -Seconds 5
+     $stateReset = $false
+     if (Test-TsDenied) { Reset-TsState; $stateReset = $true }
+     # USE LIMIT: saved login 120 baar use ho jaye to agli baar FAILED error, phir TS_AUTHKEY se naya login
+     $maxUse   = 99999999
+     $useFile  = "$env:ProgramData\Tailscale\ts-use-count.txt"
+     $useCount = 0
+     try { $useCount = [int]((Get-Content $useFile -Raw -ErrorAction SilentlyContinue).Trim()) } catch { $useCount = 0 }
+     $forceFail = $false
+     if (-not $stateReset -and $useCount -ge $maxUse) {
+      if ($env:TS_AUTHKEY) {
+       Write-Host "FAILED: saved Tailscale login $useCount baar use ho chuka (limit $maxUse). TS_AUTHKEY se naya login karenge."
+       Reset-TsState
+       $stateReset = $true
+       $forceFail = $true
+      } else {
+       Write-Host "NOTE: saved login $useCount baar use ho chuka (limit $maxUse) par TS_AUTHKEY secret nahi hai, isliye purana login hi chala rahe hain."
+      }
+     }
+     Write-Host "Tailscale saved-login use count: $useCount / $maxUse"
+     function Get-TsIp {
+      try {
+       $st = (cmd /c "`"$ts`" status --json 2>nul") | Out-String | ConvertFrom-Json
+       if ($st.BackendState -eq "Running" -and $st.TailscaleIPs) {
+        return @($st.TailscaleIPs | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' })[0]
+       }
+      } catch {}
+      return $null
+     }
+     function Get-TsState {
+      try { return ((cmd /c "`"$ts`" status --json 2>nul") | Out-String | ConvertFrom-Json).BackendState } catch { return $null }
+     }
+     $tsIP = $null
+     # saved login ko 3 baar mauka: wait -> (Stopped ho to) up -> service restart
+     for ($attempt = 1; $attempt -le 3 -and -not $tsIP -and -not $stateReset; $attempt++) {
+      for ($i = 0; $i -lt 30 -and -not $tsIP; $i++) {
+       $tsIP = Get-TsIp
+       if ($tsIP) { break }
+       $bs = Get-TsState
+       if ($bs -eq "NeedsLogin") { break }
+       Start-Sleep -Seconds 3
+      }
+      if ($tsIP) { break }
+      $bs = Get-TsState
+      Write-Host "Tailscale abhi tak Running nahi (state: $bs), self-heal try $attempt"
+      if ($bs -eq "NeedsLogin") { break }
+      if ($bs -eq "Stopped") {
+       & $ts up --unattended "--hostname=$host_name" 2>&1 | Out-Null
+      } else {
+       Restart-Service -Name "Tailscale" -Force -ErrorAction SilentlyContinue
+       Start-Sleep -Seconds 8
+      }
+     }
+     # ORDER: 1) saved login (upar)  2) normal Tailscale login link  3) sirf FAIL hone par TS_AUTHKEY
+     if ($tsIP) {
+      Write-Host "Tailscale connect ho gaya (saved login). IP: $tsIP"
+     } else {
+      Remove-Item $useFile -Force -ErrorAction SilentlyContinue
+      $out = "$env:TEMP\ts_out.txt"
+      $err = "$env:TEMP\ts_err.txt"
+      Remove-Item $out, $err -Force -ErrorAction SilentlyContinue
+      $p = $null
+      $link = $null
+      $text = ""
+      if ($forceFail) {
+       Write-Host "Limit poori hui, login link skip, seedha TS_AUTHKEY."
+      } else {
+       Write-Host "Saved login nahi chala, normal Tailscale login (link) try kar rahe hain..."
+       $p = Start-Process $ts -ArgumentList "up","--unattended","--reset","--hostname=$host_name" `
+       -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
+      }
+      for ($i = 0; $i -lt 60 -and $p -and -not $link; $i++) {
+       Start-Sleep -Seconds 2
+       $text = "$(Get-Content $out -Raw -ErrorAction SilentlyContinue)`n$(Get-Content $err -Raw -ErrorAction SilentlyContinue)"
+       if ($text -match 'https://login\.tailscale\.com/\S+') { $link = $Matches[0] }
+       elseif ($p.HasExited) { break }
+      }
+      if ($link) {
+       Write-Host "`n=============================="
+       Write-Host " TAILSCALE LOGIN LINK (isse kholo):"
+       Write-Host " $link"
+       Write-Host "==============================`n"
+       for ($i = 0; $i -lt 60 -and -not $tsIP; $i++) {
+        Start-Sleep -Seconds 5
+        $tsIP = Get-TsIp
+       }
+      } else {
+       $tsIP = Get-TsIp
+       if (-not $tsIP) { Write-Host "---- tailscale output ----"; Write-Host $text }
+      }
+      if ($tsIP) {
+       Write-Host "Tailscale connect ho gaya (login link se). IP: $tsIP"
+      } else {
+       # normal Tailscale FAIL hua -> ab TS_AUTHKEY se
+       Write-Host "Normal Tailscale login FAIL hua."
+       try { if (-not $p.HasExited) { $p.Kill() } } catch {}
+       if (-not $env:TS_AUTHKEY) {
+        Write-Host "TS_AUTHKEY secret set nahi hai. Repo Settings > Secrets > Actions me TS_AUTHKEY daalo, fail par wo automatically use hoga."
+       } else {
+        # TS_AUTHKEY se 120 baar tak try; 120 baar fail hone par hi FAILED error
+        $maxTry = 120
+        for ($n = 1; $n -le $maxTry -and -not $tsIP; $n++) {
+         if ($n % 10 -eq 0) { Write-Host "[$n/$maxTry] state wipe karke try"; Reset-TsState }
+         $rs = ($n % 2 -eq 0)
+         Write-Host "[$n/$maxTry] TS_AUTHKEY se login try (reset=$rs)"
+         Invoke-TsAuth -Reset:$rs | Out-Null
+         for ($i = 0; $i -lt 5 -and -not $tsIP; $i++) {
+          $tsIP = Get-TsIp
+          if (-not $tsIP) { Start-Sleep -Seconds 2 }
+         }
+         if (-not $tsIP -and $n -lt $maxTry) { Start-Sleep -Seconds 3 }
+        }
+        if ($tsIP) { Write-Host "Tailscale connect ho gaya (TS_AUTHKEY se). IP: $tsIP" }
+        else { Write-Host "FAILED: TS_AUTHKEY se $maxTry baar try karne ke baad bhi Tailscale connect nahi hua." }
+       }
+      }
+      if (-not $tsIP) { Write-Host "Login nahi hua, Tailscale IP nahi mila"; exit 1 }
+     }
+     # use count +1 (state ke saath save hota hai)
+     try {
+      $c = 0
+      try { $c = [int]((Get-Content $useFile -Raw -ErrorAction Stop).Trim()) } catch { $c = 0 }
+      Set-Content -Path $useFile -Value ($c + 1) -NoNewline
+      Write-Host "Tailscale use count ab: $($c + 1) / $maxUse"
+     } catch {}
+     "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+     Start-Sleep -Seconds 2
+     if (Test-Path "C:\save-ts.ps1") { & "C:\save-ts.ps1" }
+     exit 0
+  - name: Sign Out Other Users (Another user is signed in hatao)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     # autologon band taaki runneradmin dobara sign-in na ho
+     $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+     Set-ItemProperty -Path $wl -Name AutoAdminLogon -Value "0" -ErrorAction SilentlyContinue
+     Remove-ItemProperty -Path $wl -Name DefaultPassword -ErrorAction SilentlyContinue
+     # akash RDP session ke liye multiple/ghost session issue se bachne ke liye
+     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fSingleSessionPerUser -Value 1 -ErrorAction SilentlyContinue
+     function Sign-OutOthers {
+      $keep = @($env:RDP_USER, "akash")
+      $myId = (Get-Process -Id $PID).SessionId
+      $runnerIds = @(Get-Process -Name "Runner.Worker","Runner.Listener","Provjobd" -ErrorAction SilentlyContinue | ForEach-Object { $_.SessionId })
+      $lines = @(cmd /c "quser 2>nul")
+      foreach ($l in $lines) {
+       if ($l -match '^\s*>?(\S+)\s+(?:([A-Za-z0-9#\-]+)\s+)?(\d+)\s+(Active|Disc)') {
+        $u = $Matches[1]; $id = [int]$Matches[3]
+        if ($keep -contains $u) { continue }
+        if ($id -eq $myId -or $runnerIds -contains $id) { Write-Host "session $id ($u) me runner chal raha hai, sign-out skip"; continue }
+        Write-Host "Sign out: $u (session $id)"
+        logoff $id 2>&1 | Out-Null
+       }
+      }
+     }
+     Sign-OutOthers
+     Start-Sleep -Seconds 3
+     Write-Host "Sessions ab:"
+     cmd /c "quser 2>nul"
+     exit 0
+  - name: Start Self-Heal Watchdog (background)
+    continue-on-error: true
+    run: |
+     @'
+     $ErrorActionPreference = "Continue"
+     $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+     $user = if ($env:RDP_USER) { $env:RDP_USER } else { "akash" }
+     . "C:\ts-auth.ps1"
+     function Log($m) {
+      if ((Test-Path "C:\watchdog.log") -and ((Get-Item "C:\watchdog.log").Length -gt 1MB)) { Remove-Item "C:\watchdog.log" -Force -ErrorAction SilentlyContinue }
+      "[$(Get-Date -Format s)] $m" | Add-Content "C:\watchdog.log"
+     }
+     function Test-Port {
+      try { $c = New-Object Net.Sockets.TcpClient; $r = $c.BeginConnect("127.0.0.1", 3389, $null, $null); $ok = $r.AsyncWaitHandle.WaitOne(2000); $c.Close(); return $ok } catch { return $false }
+     }
+     Log "watchdog started"
+     function Sign-OutOthers {
+      $keep = @($user, "akash")
+      $runnerIds = @(Get-Process -Name "Runner.Worker","Runner.Listener","Provjobd" -ErrorAction SilentlyContinue | ForEach-Object { $_.SessionId })
+      $myId = (Get-Process -Id $PID).SessionId
+      foreach ($l in @(cmd /c "quser 2>nul")) {
+       if ($l -match '^\s*>?(\S+)\s+(?:([A-Za-z0-9#\-]+)\s+)?(\d+)\s+(Active|Disc)') {
+        $u = $Matches[1]; $id = [int]$Matches[3]
+        if ($keep -contains $u -or $id -eq $myId -or $runnerIds -contains $id) { continue }
+        logoff $id 2>&1 | Out-Null
+        Log "signed out other user: $u (session $id)"
+       }
+      }
+     }
+     $hogs = @("CompatTelRunner","mscorsvw","TiWorker","MusNotification","MoUsoCoreWorker","SearchIndexer","SearchProtocolHost","SearchFilterHost","MicrosoftEdgeUpdate","GoogleUpdate","OneDrive","ServerManager","wsqmcons","DismHost","MpCmdRun","smartscreen","WerFault","wermgr","defrag")
+     $cores = [Environment]::ProcessorCount
+     $prev = @{}
+     $tsOff = 0
+     $lastAuth = [datetime]::MinValue
+     while ($true) {
+      try {
+       $tsk = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+       if ((Get-ItemProperty $tsk -ErrorAction SilentlyContinue).fDenyTSConnections -ne 0) { Set-ItemProperty $tsk -Name fDenyTSConnections -Value 0 -Force; Log "fDenyTSConnections fixed" }
+       $t = Get-Service TermService -ErrorAction SilentlyContinue
+       if ($t -and $t.Status -ne "Running") { Start-Service TermService -ErrorAction SilentlyContinue; Log "TermService started" }
+       elseif (-not (Test-Port)) { Restart-Service TermService -Force -ErrorAction SilentlyContinue; Log "RDP port was down, TermService restarted" }
+       if (-not (Get-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue)) {
+        netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389 | Out-Null
+        Log "firewall rule re-added"
+       }
+       $u = Get-LocalUser -Name $user -ErrorAction SilentlyContinue
+       if (-not $u) { Log "user $user missing (create step dobara chalana padega)" }
+       else {
+        if (-not $u.Enabled) { Enable-LocalUser -Name $user; Log "user enabled" }
+        Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user -ErrorAction SilentlyContinue
+       }
+       $tsr = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+       if ((Get-ItemProperty $tsr -ErrorAction SilentlyContinue).fDisableAudioCapture -ne 0) { Set-ItemProperty $tsr -Name fDisableAudioCapture -Value 0 -Type DWord -ErrorAction SilentlyContinue; Log "mic redirection re-enabled" }
+       # logged-in users ke liye mic allow (HKCU level)
+       Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object {
+        $ck = "Registry::HKEY_USERS\$($_.PSChildName)\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+        if (-not (Test-Path $ck)) { New-Item -Path $ck -Force | Out-Null }
+        if ((Get-ItemProperty $ck -ErrorAction SilentlyContinue).Value -ne "Allow") { Set-ItemProperty -Path $ck -Name Value -Value Allow -Type String -ErrorAction SilentlyContinue; Log "user mic consent set to Allow" }
+       }
+       $um = Get-Service UmRdpService -ErrorAction SilentlyContinue
+       if ($um -and $um.Status -ne "Running") { Start-Service UmRdpService -ErrorAction SilentlyContinue; Log "UmRdpService started" }
+       $a = Get-Service Audiosrv -ErrorAction SilentlyContinue
+       if ($a -and $a.Status -ne "Running") { Start-Service Audiosrv -ErrorAction SilentlyContinue; Log "Audiosrv started" }
+       $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
+       if ($svc -and $svc.Status -ne "Running") { Start-Service Tailscale -ErrorAction SilentlyContinue; Log "Tailscale service started" }
+       elseif ($svc) {
+        $st = $null
+        try { $st = (cmd /c "`"$ts`" status --json 2>nul") | Out-String | ConvertFrom-Json } catch {}
+        if ($st -and $st.BackendState -eq "Stopped") { & $ts up --unattended 2>&1 | Out-Null; Log "Tailscale up (was Stopped)" }
+        elseif ($st -and $st.BackendState -eq "NeedsLogin") {
+         if ($env:TS_AUTHKEY -and (((Get-Date) - $lastAuth).TotalSeconds -gt 180)) {
+          $lastAuth = Get-Date
+          Log "Tailscale NeedsLogin, TS_AUTHKEY se re-login"
+          [void](Invoke-TsAuth)
+         }
+        }
+        elseif ($st -and $st.BackendState -ne "Running") { Restart-Service Tailscale -Force -ErrorAction SilentlyContinue; Log "Tailscale restarted (state: $($st.BackendState))" }
+        elseif ($st) {
+         # Running dikh raha hai par control server se offline ho to restart
+         if ($st.Self -and $st.Self.Online -eq $false) { $tsOff++ } else { $tsOff = 0 }
+         if ($tsOff -ge 4) { $tsOff = 0; Restart-Service Tailscale -Force -ErrorAction SilentlyContinue; Log "Tailscale restarted (Self offline ~2 min)" }
+        }
+       }
+       Sign-OutOthers
+       $sp = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
+       if (-not (Test-Path $sp)) { New-Item -Path $sp -Force | Out-Null }
+       Set-ItemProperty -Path $sp -Name runneradmin -Value 0 -Type DWord -ErrorAction SilentlyContinue
+       $mp = Get-MpPreference -ErrorAction SilentlyContinue
+       if ($mp -and -not $mp.DisableRealtimeMonitoring) { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue; Log "Defender real-time off again" }
+       # faltu CPU khane wale processes band
+       Get-Process -Name $hogs -ErrorAction SilentlyContinue | ForEach-Object { Log "killed hog: $($_.ProcessName)"; Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+       # runner ke apne processes halke chalein
+       Get-Process -Name "Runner.Worker","Runner.Listener","Provjobd" -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.PriorityClass -ne "BelowNormal") { $_.PriorityClass = "BelowNormal" } } catch {} }
+       # kaun zyada CPU kha raha hai, log me likho (15% se upar)
+       $now = @{}
+       foreach ($pr in (Get-Process -ErrorAction SilentlyContinue)) { try { $now[$pr.Id] = @($pr.ProcessName, [double]$pr.CPU) } catch {} }
+       foreach ($id in $now.Keys) {
+        if ($prev.ContainsKey($id)) {
+         $pct = (($now[$id][1] - $prev[$id][1]) / (30 * $cores)) * 100
+         if ($pct -ge 15) { Log ("HIGH CPU: {0} (pid {1}) {2:N0}%" -f $now[$id][0], $id, $pct) }
+        }
+       }
+       $prev = $now
+      } catch { Log "watchdog error: $_" }
+      Start-Sleep -Seconds 30
+     }
+     '@ | Set-Content -Path "C:\watchdog.ps1"
+     Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:\watchdog.ps1"
+     Write-Host "Watchdog background me shuru (log: C:\watchdog.log)"
+     exit 0
+  - name: Verify RDP Accessibility
+    run: |
+     Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+     $ok = $false
+     for ($i = 0; $i -lt 8 -and -not $ok; $i++) {
+      $ok = (Test-NetConnection -ComputerName 127.0.0.1 -Port 3389 -WarningAction SilentlyContinue).TcpTestSucceeded
+      if (-not $ok) {
+       Write-Host "RDP port down, auto-fix: TermService restart (try $($i+1))"
+       Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0 -Force -ErrorAction SilentlyContinue
+       Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
+       Start-Sleep -Seconds 5
+      }
+     }
+     if (-not $ok) {
+      Write-Error "RDP port 3389 not listening"
+      exit 1
+     }
+     Write-Host "RDP port 3389 up!"
+  - name: Make Sure Chrome Is Installed (background)
+    continue-on-error: true
+    run: |
+     @'
+     $ErrorActionPreference = "Continue"
+     function Log($m) { "[$(Get-Date -Format T)] $m" | Add-Content "C:\bg-install.log" }
+     $c64 = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+     $c32 = "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
+     if ((Test-Path $c64) -or (Test-Path $c32)) { Log "Chrome already present, skip" }
+     else {
+      Log "installing chrome"
+      choco install googlechrome -y --no-progress 2>&1 | Out-File "C:\bg-choco-chrome.log"
+      Log "chrome exit: $LASTEXITCODE"
+     }
+     & "C:\make-shortcuts.ps1" | Out-Null
+     Log "bg install done"
+     '@ | Set-Content -Path "C:\bg-install.ps1"
+     Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:\bg-install.ps1"
+     Write-Host "Chrome check background me shuru, RDP ready hai."
+  - name: Maintain Connection
+    timeout-minutes: 345
+    run: |
+     Write-Host "`n=== RDP ACCESS ==="
+     Write-Host "Address: $env:TAILSCALE_IP"
+     Write-Host "Username: $env:RDP_USER"
+     Write-Host "Password: $env:RDP_PASS"
+     Write-Host "==================`n"
+     # save ka kaam (tar/compress) background me halka chale, RDP slow na ho
+     try { (Get-Process -Id $PID).PriorityClass = "BelowNormal" } catch {}
+     $n = 0
+     # 6 ghante ke hard limit se pehle khud nikal jao, taki Final Save normal chale
+     $deadline = [long]$env:JOB_START + (335 * 60)
+     if (-not $env:JOB_START) { $deadline = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + (320 * 60) }
+     while ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt $deadline) {
+      Write-Host "[$(Get-Date)] RDP Active"
+      if (($n -lt 15) -and (Test-Path "C:\bg-install.log")) { Get-Content "C:\bg-install.log" -Tail 2 | ForEach-Object { Write-Host "  bg: $_" } }
+      Start-Sleep -Seconds 60
+      $n++
+      if (Test-Path "C:\RDPData\Desktop\save-now.txt") {
+       Remove-Item "C:\RDPData\Desktop\save-now.txt" -Force -ErrorAction SilentlyContinue
+       Write-Host "save-now.txt mila, abhi full save kar rahe hain"
+       if (Test-Path "C:\save-quick.ps1") { & "C:\save-quick.ps1" }
+       & "C:\save-data.ps1"
+       if (Test-Path "C:\save-apps.ps1") { & "C:\save-apps.ps1" }
+      }
+      # chhota save (Tailscale login + taskbar) har 3 minute, upload sirf change hone par
+      if ($n % 3 -eq 0 -and (Test-Path "C:\save-quick.ps1")) { & "C:\save-quick.ps1" }
+      # bhari save deadline ke bilkul paas shuru nahi karte, wo kaam Final Save karega
+      $left = $deadline - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+      if ($left -gt 600) {
+       if ($n % 10 -eq 0 -and (Test-Path "C:\save-apps.ps1")) { & "C:\save-apps.ps1" }
+       if ($n % 15 -eq 0) { & "C:\save-data.ps1" }
+      }
+     }
+     Write-Host "Time limit ke paas pahunch gaye, ab Final Save chalega, phir run khatam. Dobara chalane ke liye Run workflow dabao."
+     exit 0
+  - name: Final Save (cancel par bhi chalega)
+    if: always()
+    run: |
+     # sabse zaroori + chhota data (Tailscale login, taskbar) PEHLE, cancel par time kam milta hai
+     if (Test-Path "C:\save-quick.ps1") { & "C:\save-quick.ps1" }
+     $names = "chrome","msedge","firefox","brave","opera","vivaldi","Code","Antigravity","Discord","DiscordPTB","DiscordCanary","Update","Telegram","Spotify","slack","notepad++","Unity Hub","Unity"
+     Get-Process -Name $names -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+     foreach ($n in $names) { taskkill /IM "$n.exe" 2>&1 | Out-Null }
+     Start-Sleep -Seconds 12
+     Get-Process -Name $names -ErrorAction SilentlyContinue | Stop-Process -Force
+     Start-Sleep -Seconds 2
+     if (Test-Path "C:\save-quick.ps1") { & "C:\save-quick.ps1" }
+     if (Test-Path "C:\save-data.ps1") { & "C:\save-data.ps1" }
+     if (Test-Path "C:\save-apps.ps1") { & "C:\save-apps.ps1" }
+     exit 0
